@@ -1,5 +1,102 @@
 # spryte
 
+## 0.18.0
+
+### Minor Changes
+
+- 87e774d: `depth(draw, mode, { range, at }, fn)` draws against a depth buffer, so what's nearer hides what's behind it whatever the call order: isometric scenes, walls in front of and behind people. Give sprites `{ depth }` (larger nearer), `draw.sprites` `each.depth`, and draw in three modes: `"opaque"` (written, no blending), `"cutout"` (pixels below half alpha dropped, the rest at full alpha) and `"blend"` (tested, not written, blended). spryte never reorders draws. Replayed layers keep their depths, shapes and text sit at the block's `at`, a custom shader can set each pixel's depth by defining `float depth(float d, vec2 uv)`, and render targets take `{ depth: "buffer", depthBits: 16 | 24 }`. Needs `createRenderer(canvas, { depth: true })`. The code loads with the first call: games that never use it grow by 140 bytes. See ADR 0020.
+- d1b20cb: `draw.external(run)` runs raw GPU code in the middle of a frame, in draw order. On WebGL2, spryte submits what's queued, unbinds its sampler objects, calls `run` with the raw context, then binds again its program, vertex array, blend state, destination, viewport, clip and the GL state it keeps fixed. Code that draws with its own GL state, such as three.js rendering on the same context, fits between two sprites. On Canvas 2D, `run` gets the context between `save()` and `restore()`.
+  
+  `draw.lend(key, texture, width, height, { flipY })` draws a GL texture spryte doesn't own, such as a three.js render target's texture, wherever an image goes: `key` is a new `ExternalTexture`. spryte never uploads to or deletes the texture. `flipY: true` is for textures rendered into a framebuffer, which are stored bottom row first; source rectangles still count from the top left. Lending again replaces the texture, and `draw.invalidate(key)` forgets it. Canvas 2D skips lent textures.
+  
+  A guide (debuff.jp `/spryte/three-js`) and `examples/three` show three.js rendering into a `WebGLRenderTarget` inside `draw.external` and drawn with `draw.lend`. three.js is a dependency of the example only. `@debuffjp/core` games reach both through `game.draw` with no core change, and import `ExternalTexture` from `spryte`. Core pins spryte exactly; the release moves that pin to the new version and publishes core with it.
+- 54e7c07: The canvas no longer gets a depth buffer it never uses. WebGL's default gave every spryte canvas one (usually 24 bits, about 4 bytes per pixel: some 12 MB on a 1170 × 2532 phone screen), and Chrome cleared it every frame. A game that sets up its own depth tests through `draw.raw` passes the new `depth: true` option to `createRenderer` to keep it.
+
+### Patch Changes
+
+- 86a8443: Frames with many batches no longer stall on Mali GPUs. Each batch used to rewrite the start of one instance buffer, which made the GPU finish the frame's earlier batches first: on a Mali-G715 phone, 200 batch breaks (blend, shader or clip changes, or more than 8 images) took 253 ms a frame. Each batch now gets fresh storage, as `draw.sprites`, shapes and lines already did, and the same frame holds the display's 16.8 ms refresh. Custom shaders' `user` values upload the same way.
+
+## 0.17.0
+
+### Minor Changes
+
+- 99f8c60: `parseKtx2(bytes)` reads a KTX2 file of BC7, ETC2 or ASTC 4x4 blocks into a `CompressedTexture`, which `draw.sprite` and the other image draws take like any image. It stays compressed in video memory, at 1 byte per pixel instead of 4. `draw.compressedFormats` lists the families the GPU decodes, so a game can pick which file to load. WebGL2 only: the Canvas 2D fallback skips compressed textures with one warning. Supercompressed files (Basis, zstd) aren't supported. Part of #120.
+
+## 0.16.0
+
+### Minor Changes
+
+- 8784a2c: `source(uv)` in custom shaders now takes a `highp` uv, as do spryte's built-in effect and blur. Shaders run under `precision mediump float`, so before this a texture read through `source()` was addressed at fp16 on many mobile GPUs and sampled the wrong texels in images past about 1024 px, whatever precision the effect declared. The documented signature is now `vec4 effect(vec4 color, highp vec2 uv)`; an unqualified `vec2 uv` still compiles but stays mediump. Reported in #110.
+- 8784a2c: `Shader.set()` with the value a uniform already has no longer ends the batch. Numbers and arrays compare by value; a texture, or the same array object passed again (its contents may have changed), still flushes. The Shader docs now say that a shader switch and a uniform change each end a batch, and show the pattern for per-sprite values: one `withShader` around the whole walk. Reported in #109.
+- 8784a2c: `source()` in custom shaders picks the batch's texture with a `switch` instead of a chain of eight `if`s. A 16-tap effect over eight textures took about 35% less frame time on an RTX 5060 (7.1 ms to 4.6 ms median for 32 full-HD layers), with the same pixels. One-tap effects, including spryte's default program, showed no measurable change. Reported in #111.
+- 8784a2c: `draw.sprite` takes `user` and `user2` options: two floats a custom shader reads as `user()` and `user2()`, as `draw.sprites` copies already could through `each`. The sprite stays in the batch, so a per-sprite parameter (a share, a variant, a flag) no longer has to be packed into the tint. Sprites that set neither read 0. The values travel in a separate buffer that is uploaded only for a batch that uses them, so draws without a custom shader don't change. `spriteOptions()` includes the two new fields. Reported in #113.
+- 8784a2c: `asData(image, { premultiply: false })` uploads an image with straight alpha, under either blend space, so data packed into RGBA (timings, indices) survives where alpha is below 255. Other images still upload premultiplied. It works for an `<img>`; a canvas already holds premultiplied pixels, and an `ImageBitmap` keeps the `premultiplyAlpha` it was made with. Reported in #112.
+
+### Patch Changes
+
+- bed271b: A render target refilled with `draw.into()` after it was drawn stays filled. Its texture could still be bound to a texture unit from the earlier draw (or from its own creation), so the next draw into it was a feedback loop: WebGL rejected it and logged `GL_INVALID_OPERATION ... Feedback loop formed between Framebuffer and active Texture`, and the target stayed blank. Switching to a target now rebinds the 8 sprite units first. The same loop hit frames of shapes only under `blendSpace: "linear"`, whose sRGB framebuffer texture stayed bound after `end()` presented it; it no longer does. Reported in #118.
+
+## 0.15.0
+
+### Minor Changes
+
+- 01bb09c: Add `lines(draw, segments, count?, options?, each?)`: many lines in one call, for graph edges, grids and vector fields. `segments` is x1, y1, x2, y2 per line. On WebGL2 it's one instanced draw call and a `Float32Array` is uploaded as is; options set a shared `width`, `color` and `alpha`, and `each` adds a per-line `width` or `color`. Each line lands on the pixels `line()` draws with the same values. On the Canvas 2D fallback each line is drawn with `draw.line()`. Import it from `spryte` like `polyline`: apps that don't use it don't bundle it.
+
+## 0.14.0
+
+### Minor Changes
+
+- 9692a38: `draw.sprites` takes `each.user`, one float per copy (an array, or an offset into the record with `stride`). A custom shader reads it as `user()`: a copy's place in a row for a staggered effect, a particle's age, a tile variant. `user()` is 0 for anything that isn't a `draw.sprites` copy. The default program ignores the value, and so does the Canvas 2D fallback. Its cost on the instanced path hasn't been measured yet.
+- 634e501: Render targets can hold values above 1. `draw.createTarget(w, h, { format: "rgba16f" })` stores half floats where WebGL2 has `EXT_color_buffer_float` or `EXT_color_buffer_half_float`, and falls back to `rgba8` elsewhere; `target.format` says which you got and `draw.supportsTarget(format)` asks without making one.
+- 73050a1: `createRenderer(canvas, { blendSpace: "linear" })` blends in linear light on WebGL2. With the default sRGB blending, anti-aliased edges come out dark, so dark text on light paper looks heavier and light text on dark paper thinner; in linear light the weight stays the same when the colours swap, and soft edges and glows add up like light. Drawing goes to an sRGB framebuffer that `end()` copies to the canvas, one extra full-screen pass. Colour images and render targets are stored as sRGB. New `asData(image)` keeps a data image (an MSDF atlas, a lookup table) raw; call it before the image is first drawn. `draw.createTarget(w, h, { data: true })` does the same for a render target that holds data, such as a simulation field. Every shader now has `spryte_toLinear(rgb)`, which converts an sRGB colour under linear blending and returns it unchanged otherwise, and `SPRYTE_LINEAR` is defined in linear mode. The default is unchanged, and Canvas 2D and shared renderers always blend sRGB.
+- 25cf5fc: `Shader.set()` takes uniform arrays and textures as well as floats and vectors.
+  
+  ```ts
+  const fx = draw.createShader(`
+    uniform vec4 pool[64];
+    uniform sampler2D noise;
+    vec4 effect(vec4 color, vec2 uv) { return source(uv) * color * pool[0] * texture(noise, frameUv()).r; }
+  `);
+  fx.set("pool", poolValues);                     // Float32Array or number[], packed flat
+  fx.set("noise", noiseCanvas, { smooth: true }); // image, canvas, ImageBitmap or render target
+  ```
+  
+  - Arrays set `float`, `vec2`, `vec3` and `vec4` arrays. spryte reads the type from the compiled shader, so 4 numbers on a `float[4]` set the array and on a `vec4` set the vector. A length that isn't a whole number of elements, or is longer than the declared array, throws an error naming the uniform.
+  - A texture on a `sampler2D` goes on its own texture unit from 8 up, apart from the 8 units sprite batches use, and stays bound for every batch drawn with the shader. Filtering is nearest unless `smooth` is set. A render target reads from its bottom row (`uv.y` runs bottom to top), and a shader can't sample the target it draws into.
+  - Bad values throw at `set()` while the shader is in use, or when `withShader`, or `into()` with the shader active, would start using them, before anything changes.
+  - `set()` on a uniform the compiler removed does nothing, as it did for floats and vectors.
+  
+  Floats and tuples on plain uniforms behave as before. The Canvas 2D fallback still draws without the effect.
+
+### Patch Changes
+
+- 4b1074d: `isData` also accepts images tagged with `Symbol.for("spryte.data")`, so a library such as shodo can mark its MSDF atlases as data under `blendSpace: "linear"` without importing spryte. The tag also works when a bundle holds two copies of spryte.
+
+## 0.13.0
+
+### Minor Changes
+
+- 159795e: `spriteOptions(o)` builds `draw.sprite` options with every field present (`undefined` for a default), so all of a game's options objects share one shape. V8 caches `draw.sprite`'s property reads for up to four shapes, and a game passing `{ rotation }` in one place, `{ tint }` in another and `{}` elsewhere goes past that. With eight shapes, 200k `draw.sprite` calls took 13.9-14.7 ms in Node 22; the same eight built with `spriteOptions` took 7.1-8.4 ms. Build each object once and change its fields in place. A game that only ever passes one or two shapes doesn't need it. `@debuffjp/core` re-exports it. The fields of `SpriteDrawOptions` now accept `undefined` explicitly, which means the default as before.
+
+### Patch Changes
+
+- 84a9191: Unrotated pixel-art sprites cost less CPU. Snapping each one to whole pixels used `Math.round`, which V8 runs slowly. spryte now uses `Math.floor(v + 0.5)`, which rounds the same way. In 2dbench's bunny scene (200k unrotated `draw.sprite` calls, RTX 5060 Laptop, Chrome), the median frame went from 18.6 ms to 14.6 ms over 5 interleaved rounds, and pixel parity held. Rotated and smooth sprites never took that path, so they're unchanged.
+- ec09e10: `draw.sprite` is small enough again for V8 to inline into a game's loop. Its layer-recording and Canvas 2D paths now live in a separate method. When V8 can't inline a call, it boxes the call's number arguments on the heap, which meant garbage for every sprite. In 2dbench's bunny scene (200k sprites, RTX 5060 Laptop, Chrome), the median frame went from 15.3 ms to 14.7 ms over 5 interleaved rounds. The mixed scene didn't change.
+
+## 0.12.5
+
+### Patch Changes
+
+- 719cea8: The shader docs (JSDoc on `Shader` and `withShader`, `docs/api.md`) now say what custom shaders do with shapes. `rect()`, `line()` and `circle()` run the effect, with `frameUv()` from (0, 0) to (1, 1) across each, so a full-screen vignette can be a `rect()` over the view with no render target. The vector shapes (`polygon`, `polyline`, `roundRect`, `ring`) and `mesh` draw without the effect. Up to 0.12.3 the docs said shapes get (0, 0), which was wrong for both. They also note that `uv.y` runs bottom to top on a render target, where `frameUv()` runs top to bottom. Behaviour is unchanged.
+
+## 0.12.4
+
+### Patch Changes
+
+- ce39b44: On WebGL2, a frame that threw before `end()` no longer leaks its unfinished batch into the next frame. Before, the next `begin()` cleared the screen and then drew the stale sprites and shapes on top.
+- b87e7f9: On WebGL2, an image drawn before it finished loading no longer keeps drawing as a white box once it loads. The renderer's one-entry texture cache remembered the white placeholder for the image, so its pixels were never uploaded until a rect, circle or text draw happened to reset the cache. Canvas 2D was not affected.
+- 91e3c60: A renderer disposed before its Canvas 2D fallback finished loading stays disposed. Before, the fallback replaced the disposed stand-in when it arrived, so the renderer drew again despite "using this Draw afterwards throws".
+
 ## 0.12.3
 
 ### Patch Changes

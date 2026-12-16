@@ -1,6 +1,6 @@
 {
   "name": "spryte",
-  "version": "0.12.3",
+  "version": "0.18.0",
   "description": "Blazing fast 2D renderer for the web: 2-4x faster than the most popular one, at about a seventh of its size. Verified in an open benchmark.",
   "keywords": [
     "2d",
@@ -53,6 +53,8 @@
     "example": "vite examples/minimal",
     "example:lens": "vite examples/lens",
     "example:flow": "vite examples/flow",
+    "example:million": "vite examples/million",
+    "example:pool": "vite examples/pool",
     "example:phaser": "vite examples/phaser",
     "test:phaser": "node examples/phaser/check.mjs",
     "example:pixi": "vite examples/pixi",
@@ -61,7 +63,11 @@
     "example:jupiter": "vite examples/jupiter",
     "example:html": "vite examples/html-in-canvas",
     "example:mesh": "vite examples/mesh",
+    "example:batches": "vite examples/batches",
+    "example:depth": "vite examples/depth",
     "test:pixi": "node examples/pixi/check.mjs",
+    "example:three": "vite examples/three",
+    "test:three": "node examples/three/check.mjs",
     "test:browser": "node browser-test/run.mjs"
   },
   "publishConfig": {
@@ -69,9 +75,9 @@
   },
   "devDependencies": {
     "happy-dom": "^21.0.3",
-    "playwright-core": "1.64.1",
+    "playwright-core": "1.65.0",
     "typescript": "^7.0.2",
-    "vite": "^8.3.5",
+    "vite": "^8.3.7",
     "vitest": "^5.0.5"
   }
 }

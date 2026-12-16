@@ -95,6 +95,12 @@ export function whole(draw: Draw, t: RenderTarget, o: Offscreen, shader: Shader 
   m[4] = 0;
   m[5] = 0;
   draw.quads++;
+  // Inside depth(): one quad over the whole destination, mostly see-through, so it's tested at the block's `at`
+  // and never written, whatever the mode.
+  const dm = draw.dm;
+  const tested = dm !== null && dm.mode !== "blend" && draw.target === o.outer;
+  if (tested) draw.backend.setDepth?.("blend", dm.lo, dm.hi, dm.at);
   draw.backend.quad(m, t, 0, 0, t.width, t.height, 0xffffffff, 0, smooth);
+  if (tested) draw.backend.setDepth?.(dm.mode, dm.lo, dm.hi, dm.at);
   if (outer !== shader) draw.backend.setShader(outer);
 }

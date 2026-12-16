@@ -6,7 +6,7 @@
 
 ![Most sprites each library holds at 60 fps, per 2dbench scene](https://debuff.jp/charts/max-at-60fps.svg)
 
-You draw in immediate mode (sprites, bulk sprites, meshes, nine-slice panels, tiled fills, shapes and strokes, text, clips, masks, blend modes, filters, render targets and custom shaders), and spryte batches it onto WebGL2 with instancing, falling back to Canvas 2D automatically. No dependencies, no scene graph, no game framework.
+You draw in immediate mode (sprites, bulk sprites, meshes, nine-slice panels, tiled fills, shapes and strokes, text, clips, masks, blend modes, filters, render targets, custom shaders and depth), and spryte batches it onto WebGL2 with instancing, falling back to Canvas 2D automatically. No dependencies, no scene graph, no game framework.
 
 > **Alpha.** spryte is the renderer inside [debuff](https://debuff.jp), where games already run on it. The API may still change before 1.0. It's measured on desktop Chrome and Chromium (Windows, Linux and macOS; NVIDIA, AMD and Apple GPUs), iPhone Safari and Chrome, and Firefox on Android, and its one-call-per-sprite path is ahead of PixiJS on every device so far ([results across devices](https://github.com/debuffjp/2dbench#across-devices)). Safari on macOS isn't covered yet: [run 2dbench on your device](https://debuffjp.github.io/2dbench/mobile.html) to help.
 
@@ -45,24 +45,25 @@ Games are where spryte started, but anything that draws lots of moving 2D things
 
 ## Why spryte
 
-Against PixiJS 8 on the same machine, assets and simulation, over 3-7 interleaved rounds in [2dbench](https://github.com/debuffjp/2dbench), after a pixel-parity gate (desktop Chrome, RTX 5060 laptop, spryte 0.7.2, 28 October 2026). The comparison went through a fairness review aimed at breaking it. Method, raw data and caveats are in [benchmarks](https://github.com/debuffjp/spryte/blob/main/docs/benchmarks.md).
+Against PixiJS 8 on the same machine, assets and simulation, over 3-7 interleaved rounds in [2dbench](https://github.com/debuffjp/2dbench), after a pixel-parity gate (desktop Chrome, RTX 5060 laptop, spryte 0.13.0, 11 November 2026). The comparison went through a fairness review aimed at breaking it. Method, raw data and caveats are in [benchmarks](https://github.com/debuffjp/spryte/blob/main/docs/benchmarks.md).
 
 | | spryte | PixiJS 8 | |
 | --- | --- | --- | --- |
 | JS at startup (brotli) | **12.7 kB** | 87.8 kB | ~7x smaller |
-| 200k particles, per-particle scale, rotation, tint and alpha all changing | **6.3 ms** | 23.5 ms (`ParticleContainer`) | 3.7x faster |
-| 50k sprites with rotation, scale and tint, one call each | **5.5 ms** | 20.2 ms (`Sprite`) | 3.7x faster |
-| 200k sprites, position only, bulk | **2.7 ms** | 7.7 ms (`ParticleContainer`) | 2.9x faster |
+| 200k particles, per-particle scale, rotation, tint and alpha all changing | **6.0 ms** | 19.8 ms (`ParticleContainer`) | 3.3x faster |
+| 50k sprites with rotation, scale and tint, one call each | **3.9 ms** | 17.5 ms (`Sprite`) | 4.5x faster |
+| 200k sprites, position only, bulk | **2.7 ms** | 6.4 ms (`ParticleContainer`) | 2.4x faster |
 
 ![Frame time by sprite count for dynamic particles: spryte and PixiJS, with the 60 fps budget](https://debuff.jp/charts/particles.svg)
 
 *Charts from [2dbench](https://github.com/debuffjp/2dbench), the same run as the table (3-7 rounds depending on the scene). Lower lines are faster; the dashed line is the 60 fps budget.*
 
-In [2dbench](https://github.com/debuffjp/2dbench)'s raycaster scene (a retro first-person maze drawn as thousands of texture slices), spryte held 10,000 enemies at 60 fps against PixiJS `Sprite`'s 5,000. The gap is per-sprite work: a PixiJS `Sprite` is a scene-graph object updated, bounded and batched every frame, while spryte writes a few numbers per sprite into a typed array and the GPU expands them. Static scenes, where PixiJS can cache, are much closer.
+In [2dbench](https://github.com/debuffjp/2dbench)'s raycaster scene (a retro first-person maze drawn as thousands of texture slices), spryte held 20,000 enemies at 60 fps against PixiJS `Sprite`'s 5,000. The gap is per-sprite work: a PixiJS `Sprite` is a scene-graph object updated, bounded and batched every frame, while spryte writes a few numbers per sprite into a typed array and the GPU expands them. Static scenes, where PixiJS can cache, are much closer.
 
 Against Phaser 4 on the same laptop, spryte draws moving sprites 2.2-3.1x faster than Phaser's `Image` and 5x faster than its `SpriteGPULayer`, at 12.7 kB of JavaScript against Phaser's 276.6 kB ([spryte vs Phaser](https://debuff.jp/blog/spryte-vs-phaser)). A Phaser game can keep Phaser and hand its heaviest effects to spryte, inside Phaser's frame and depth order, through an `Extern` (`spryte/phaser`, see the [API docs](docs/api.md#phaser-4-sprytephaser)). A PixiJS v8 app can do the same through a `RenderContainer` (`spryte/pixi`, [API docs](docs/api.md#pixijs-v8-sprytepixi)). Both share the engine's own GPU textures, so nothing is uploaded twice.
 
 - **Bulk sprites with no per-sprite JavaScript.** On WebGL2, pass a `Float32Array` of positions (plus optional per-copy scale, rotation and colour arrays) and spryte uploads it as is.
+- **Bulk lines the same way.** `lines(draw, …)` takes a `Float32Array` of endpoints and draws every line in one call, with optional per-line width and colour: the 1.17 million edges of a citation graph in one draw call (since 0.15).
 - **Immediate mode.** There are no display objects to create, pool or destroy. Draw what you want this frame.
 - **Verified output.** Real-GPU pixel checks prove that the bulk paths, render targets and shaders draw exactly what the simple path draws.
 
@@ -73,7 +74,14 @@ draw.sprites(spark, positions, count, { tint: "#ffd36b" }, { scale, rotation, co
 // Post-processing: draw into a target, then draw the target through a shader.
 draw.into(scene, () => drawWorld(draw));
 draw.withShader(crt, () => draw.sprite(scene, 0, 0, { origin: [0, 0] }));
+
+// Custom shaders take uniform arrays and textures, and read one float per copy as user().
+fx.set("pool", poolValues);                      // uniform vec4 pool[64], packed flat
+fx.set("noise", noiseCanvas, { smooth: true });  // uniform sampler2D noise
+draw.withShader(fx, () => draw.sprites(tile, positions, count, {}, { user: place }));
 ```
+
+Shader features by version: floats and vectors from the start, `frameUv()` since 0.10, uniform arrays, textures and `each.user` since 0.13.
 
 ## Docs
 

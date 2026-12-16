@@ -1,0 +1,10 @@
+{
+  "name": "spryte-example-three",
+  "private": true,
+  "type": "module",
+  "description": "three.js drawing on spryte's WebGL2 context in the middle of a frame, with a real-GPU check (npm install here, then `npm run test:three` in packages/spryte).",
+  "devDependencies": {
+    "@types/three": "0.187.0",
+    "three": "0.187.0"
+  }
+}

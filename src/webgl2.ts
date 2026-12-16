@@ -1,13 +1,24 @@
-import type { Backend, BlendMode, ClipRect, Matrix, RawContext, TextureSource } from "./backend.js";
+import {
+  type Backend,
+  type BlendMode,
+  type ClipRect,
+  type ExternalContext,
+  type Matrix,
+  pixel,
+  type RawContext,
+  type TextureSource,
+} from "./backend.js";
 import { type CopySpec, copyAt, frameAt, placeAt } from "./copies.js";
 import type { Frame, SpriteDrawOptions } from "./draw.js";
+import { type CompressedFormat, CompressedTexture } from "./ktx2.js";
 import type { Layer } from "./layer.js";
-import type { Shader } from "./shader.js";
+import { byteToLinear, isData, isStraight, linearContexts, prelude } from "./linear.js";
+import type { Shader, UniformArray, UniformValue } from "./shader.js";
 import type { ShapeBuffer } from "./shapes.js";
-import { RenderTarget } from "./target.js";
+import { ExternalTexture, RenderTarget, type TargetFormat } from "./target.js";
 
 /** Texture units sampled per batch. 8 is guaranteed on every WebGL2 implementation's fragment stage (min 16). */
-const UNITS = 8;
+export const UNITS = 8;
 
 /** Added to an instance's texture unit: a sprite (`SPRITE`), and one whose position is already whole pixels (`PLACED`). */
 const SPRITE = 16;
@@ -20,7 +31,7 @@ const SNAP = 64;
  * A sprite carries `draw.sprite`'s own values, and the vertex shader does the transform algebra under the
  * batch's transform (`u_linear`, `u_mt`), which saves the CPU a cos, a sin and a matrix product per sprite.
  */
-const VERT = `#version 300 es
+export const VERT = `#version 300 es
 layout(location=0) in vec2 a_corner;
 layout(location=1) in vec4 a_0;      // quad: a, c, e, b    sprite: x, y, rotation, scaleX
 layout(location=2) in vec4 a_1;      // quad: d, f, u0, v0  sprite: scaleY, originX, originY, flash
@@ -67,7 +78,7 @@ void main() {
   }
   vec2 clip = p / u_view * 2.0 - 1.0;
   gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-  v_color = vec4(a_color.rgb * a_color.a, a_color.a);
+  v_color = vec4(spryte_toLinear(a_color.rgb) * a_color.a, a_color.a);
   v_unit = unit;
 }`;
 
@@ -100,7 +111,7 @@ uniform vec4 u_color;
 uniform float u_flash;
 out vec4 outColor;
 void main() {
-  vec4 t = texture(u_tex, v_uv) * vec4(u_color.rgb * u_color.a, u_color.a);
+  vec4 t = texture(u_tex, v_uv) * vec4(spryte_toLinear(u_color.rgb) * u_color.a, u_color.a);
   outColor = vec4(mix(t.rgb, vec3(t.a), u_flash), t.a);
 }`;
 
@@ -108,7 +119,7 @@ void main() {
  * Copies with per-copy scale, rotation and colour (`draw.sprites` with `each`). The same algebra as
  * `draw.sprite`, run per vertex; absent attributes read constant defaults (scale 1, rotation 0, white).
  */
-const EACH_VERT = `#version 300 es
+export const EACH_VERT = `#version 300 es
 layout(location=0) in vec2 a_corner;
 layout(location=1) in vec2 a_pos;
 layout(location=2) in float a_scale;
@@ -116,6 +127,8 @@ layout(location=3) in float a_rot;
 layout(location=4) in uint a_color;
 layout(location=5) in vec4 a_uv;    // this copy's frame in texture space
 layout(location=6) in vec2 a_size;  // this copy's frame size in pixels
+layout(location=7) in float a_user; // each.user, read by custom shaders as user()
+layout(location=8) in float a_user2; // each.user2, read as user2()
 uniform vec2 u_view;
 uniform vec4 u_linear;  // current transform, linear part
 uniform vec2 u_mt;      // current transform, translation
@@ -126,9 +139,13 @@ uniform vec4 u_color;   // shared tint × alpha, straight
 uniform float u_snap;
 out highp vec2 v_uv;
 out highp vec2 v_local;
+out highp float v_user;
+out highp float v_user2;
 out vec4 v_color;
 void main() {
   v_local = a_corner;
+  v_user = a_user;
+  v_user2 = a_user2;
   float r = u_rot + a_rot;
   float cs = cos(r);
   float sn = sin(r);
@@ -147,7 +164,7 @@ void main() {
   v_uv = mix(a_uv.xy, a_uv.zw, a_corner);
   vec4 each = vec4(float(a_color >> 24u), float((a_color >> 16u) & 255u), float((a_color >> 8u) & 255u), float(a_color & 255u)) / 255.0;
   vec4 c = u_color * each;
-  v_color = vec4(c.rgb * c.a, c.a);
+  v_color = vec4(spryte_toLinear(c.rgb) * c.a, c.a);
 }`;
 
 const EACH_FRAG = `#version 300 es
@@ -163,19 +180,23 @@ void main() {
 }`;
 
 /** The fragment stage around a custom `effect()` when it runs on per-copy sprites: one texture, flash uniform. */
-const EACH_FRAG_HEADER = `#version 300 es
+export const EACH_FRAG_HEADER = `#version 300 es
 precision mediump float;
 in highp vec2 v_uv;
 in vec4 v_color;
 uniform sampler2D u_tex;
 uniform float u_flash;
 out vec4 outColor;
-vec4 source(vec2 uv) { return texture(u_tex, uv); }
+vec4 source(highp vec2 uv) { return texture(u_tex, uv); }
 in highp vec2 v_local;
 vec2 frameUv() { return v_local; }
+in highp float v_user;
+float user() { return v_user; }
+in highp float v_user2;
+float user2() { return v_user2; }
 `;
 
-const EACH_FRAG_MAIN = `
+export const EACH_FRAG_MAIN = `
 void main() {
   vec4 t = effect(v_color, v_uv);
   outColor = vec4(mix(t.rgb, vec3(t.a), u_flash), t.a);
@@ -186,7 +207,7 @@ void main() {
  * Sprites drawn while shapes are pending join the same batch as textured quads, so UI that alternates panels
  * and icons stays one draw call. The fragment stage is the sprite program's.
  */
-const SHAPE_VERT = `#version 300 es
+export const SHAPE_VERT = `#version 300 es
 layout(location=0) in vec4 a_posuv;   // x, y, u, v
 layout(location=1) in vec4 a_color;   // normalised RGBA
 layout(location=2) in vec4 a_extra;   // coverage, flash, texture unit / 255 (255: none)
@@ -201,30 +222,130 @@ void main() {
   vec2 clip = a_posuv.xy / u_view * 2.0 - 1.0;
   gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
   v_uv = a_posuv.zw;
-  v_color = vec4(a_color.rgb * a_color.a, a_color.a) * a_extra.x;
+  v_color = vec4(spryte_toLinear(a_color.rgb) * a_color.a, a_color.a) * a_extra.x;
   v_flash = a_extra.y;
   v_unit = int(a_extra.z * 255.0 + 0.5);
 }`;
 
-interface ShapePipeline extends ProgramInfo {
+export interface ShapePipeline extends ProgramInfo {
   vao: WebGLVertexArrayObject;
   buffer: WebGLBuffer;
   indices: WebGLBuffer;
 }
 
 /** A per-copy program: the built-in one, or a custom shader's effect compiled against it. */
-interface EachProgram extends ProgramInfo {
+export interface EachProgram extends ProgramInfo {
   at: Record<"linear" | "mt" | "origin" | "scale" | "rot" | "color" | "flash" | "snap", WebGLUniformLocation | null>;
 }
 
-interface EachPipeline extends EachProgram {
+export interface EachPipeline extends EachProgram {
   vao: WebGLVertexArrayObject;
-  /** Position, scale, rotation, colour and frame (uv + size) buffers (attribute locations 1–4, 5–6). */
+  /** Position, scale, rotation, colour and frame (uv + size), user and user2 buffers (attribute locations 1–4, 5–6, 7, 8). */
   buffers: WebGLBuffer[];
 }
 
-interface EachCustom extends EachProgram {
-  locations: Map<string, WebGLUniformLocation | null>;
+export interface EachCustom extends EachProgram {
+  slots: Map<string, Slot>;
+}
+
+/** An active uniform of a custom shader: where it is, its GLSL type and array size, and its texture unit. */
+interface Slot {
+  loc: WebGLUniformLocation | null;
+  type: number;
+  size: number;
+  /** The texture unit of a `sampler2D`, -1 for anything else. */
+  unit: number;
+}
+
+/**
+ * The active uniforms of a just-linked custom program, which must be bound, by name (`pool`, not `pool[0]`).
+ * Uniforms the compiler removed are missing, so `set()` on them does nothing. Each `sampler2D` other than
+ * spryte's `u_tex` gets its own unit from `UNITS` up: units below that belong to sprite batches.
+ */
+function customSlots(gl: WebGL2RenderingContext, program: WebGLProgram): Map<string, Slot> {
+  const slots = new Map<string, Slot>();
+  const n = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) as number;
+  let unit = UNITS;
+  for (let i = 0; i < n; i++) {
+    const info = gl.getActiveUniform(program, i);
+    if (!info) continue;
+    const name = info.name.endsWith("[0]") ? info.name.slice(0, -3) : info.name;
+    if (name === "u_tex") continue;
+    const slot: Slot = { loc: gl.getUniformLocation(program, name), type: info.type, size: info.size, unit: -1 };
+    if (info.type === gl.SAMPLER_2D) {
+      const max = gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) as number;
+      if (unit >= max)
+        throw new Error(
+          `spryte: custom shader texture \`${name}\` needs unit ${unit}, past this GPU's ${max} (spryte keeps ${UNITS} for sprites)`,
+        );
+      slot.unit = unit++;
+      gl.uniform1i(slot.loc, slot.unit);
+    }
+    slots.set(name, slot);
+  }
+  return slots;
+}
+
+/**
+ * The slot for `name`. A name that isn't an active uniform's, such as one element `pool[2]` (which `set()` has
+ * always taken), is looked up by location once and takes its type from the array it is in.
+ */
+function slotFor(gl: WebGL2RenderingContext, p: { program: WebGLProgram; slots: Map<string, Slot> }, name: string): Slot {
+  let slot = p.slots.get(name);
+  if (slot) return slot;
+  const loc = gl.getUniformLocation(p.program, name);
+  const element = /^(.+)\[(\d+)\]$/.exec(name);
+  const of = element ? p.slots.get(element[1] as string) : undefined;
+  slot =
+    of && of.unit < 0
+      ? { loc, type: of.type, size: Math.max(1, of.size - Number(element?.[2])), unit: -1 }
+      : { loc, type: 0, size: 1, unit: -1 };
+  p.slots.set(name, slot);
+  return slot;
+}
+
+/** Floats per element of a uniform array type, 0 for types `set()` doesn't take arrays for. */
+function floatsPer(gl: WebGL2RenderingContext, type: number): number {
+  if (type === gl.FLOAT) return 1;
+  if (type === gl.FLOAT_VEC2) return 2;
+  if (type === gl.FLOAT_VEC3) return 3;
+  if (type === gl.FLOAT_VEC4) return 4;
+  return 0;
+}
+
+const TYPE_NAMES: Record<number, string> = { 1: "float", 2: "vec2", 3: "vec3", 4: "vec4" };
+
+/** True for the values `Shader.set` sends with `uniform{1,2,3,4}fv`: typed arrays, and any array on a uniform array. */
+const isArrayValue = (slot: Slot, value: UniformValue | UniformArray): boolean =>
+  value instanceof Float32Array || (typeof value !== "number" && slot.size > 1);
+
+/**
+ * Throw if `value` can't go in the uniform `name`, naming it. A name the compiler removed takes anything. Numbers
+ * and tuples on plain uniforms aren't checked, as before 0.13.
+ */
+function checkUniform(
+  gl: WebGL2RenderingContext,
+  p: { program: WebGLProgram; slots: Map<string, Slot> },
+  target: RenderTarget | null,
+  name: string,
+  value: UniformValue | UniformArray | TextureSource,
+): void {
+  const slot = slotFor(gl, p, name);
+  if (slot.loc === null) return;
+  const of = `spryte: uniform \`${name}\``;
+  if (typeof value !== "number" && !Array.isArray(value) && !(value instanceof Float32Array)) {
+    if (slot.unit < 0) throw new Error(`${of} isn't a sampler2D, so set() can't take a texture for it`);
+    if (value === target) throw new Error(`spryte: shader texture \`${name}\` is the render target being drawn into`);
+    return;
+  }
+  if (!isArrayValue(slot, value as UniformValue | UniformArray)) return;
+  const per = floatsPer(gl, slot.type);
+  if (per === 0) throw new Error(`${of} isn't a float, vec2, vec3 or vec4 (array), so set() can't take an array for it`);
+  const n = (value as UniformArray).length;
+  if (n === 0 || n % per !== 0 || n > per * slot.size)
+    throw new Error(
+      `${of} is ${TYPE_NAMES[per]}${slot.size > 1 ? `[${slot.size}]` : ""}: set() got ${n} numbers, which must be a multiple of ${per} up to ${per * slot.size}`,
+    );
 }
 
 interface CopyPipeline extends ProgramInfo {
@@ -239,7 +360,7 @@ interface CopyPipeline extends ProgramInfo {
   snap: WebGLUniformLocation | null;
 }
 
-const FRAG_HEADER = `#version 300 es
+export const FRAG_BASE = `#version 300 es
 precision mediump float;
 // highp: mediump is fp16 on many mobile GPUs, too coarse to address texels in atlases past ~1024 px.
 in highp vec2 v_uv;
@@ -248,25 +369,71 @@ in float v_flash;
 flat in int v_unit;
 uniform sampler2D u_tex[${UNITS}];
 out vec4 outColor;
-vec4 source(vec2 uv) {
-  ${Array.from({ length: UNITS }, (_, i) => `if (v_unit == ${i}) return texture(u_tex[${i}], uv);`).join("\n  ")}
+// A switch, not an if chain: 35% less frame time for a 16-tap effect over 8 textures (RTX 5060, D3D11), same pixels.
+vec4 source(highp vec2 uv) {
+  switch (v_unit) {
+    ${Array.from({ length: UNITS }, (_, i) => `case ${i}: return texture(u_tex[${i}], uv);`).join("\n    ")}
+  }
   return vec4(1.0);
 }
 in highp vec2 v_local;
 vec2 frameUv() { return v_local; }
 `;
 
+export const FRAG_HEADER = `${FRAG_BASE}float user() { return 0.0; }
+float user2() { return 0.0; }
+`;
+
+/** Where a custom program reads `draw.sprite`'s user and user2. Disabled unless a sprite in the batch sets them. */
+const USER_LOC = 9;
+
+/** `VERT` and `FRAG_HEADER` for a custom shader: `user()` and `user2()` read the sprite's values, 0 for everything else. */
+export const CUSTOM_VERT = VERT.replace(
+  "void main() {\n  v_local = a_corner;",
+  `layout(location=${USER_LOC}) in vec2 a_user;
+out highp vec2 v_user;
+void main() {
+  v_user = a_user;
+  v_local = a_corner;`,
+);
+export const CUSTOM_FRAG_HEADER = `${FRAG_BASE}in highp vec2 v_user;
+float user() { return v_user.x; }
+float user2() { return v_user.y; }
+`;
+
 // Flash: push colour toward white while keeping alpha (premultiplied).
-const FRAG_MAIN = `
+export const FRAG_MAIN = `
 void main() {
   vec4 t = effect(v_color, v_uv);
   outColor = vec4(mix(t.rgb, vec3(t.a), v_flash), t.a);
 }`;
 
-const FRAG = `${FRAG_HEADER}vec4 effect(vec4 color, vec2 uv) { return source(uv) * color; }${FRAG_MAIN}`;
+export const FRAG = `${FRAG_HEADER}vec4 effect(vec4 color, highp vec2 uv) { return source(uv) * color; }${FRAG_MAIN}`;
+
+/** Linear mode's last pass: the sRGB framebuffer onto the canvas, one full-screen quad. */
+const PRESENT_VERT = `#version 300 es
+layout(location=0) in vec2 a_corner;
+out highp vec2 v_uv;
+void main() {
+  v_uv = a_corner;
+  gl_Position = vec4(a_corner * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+// Sampling the sRGB texture returns linear light; the canvas wants sRGB bytes, premultiplied.
+const PRESENT_FRAG = `#version 300 es
+precision highp float;
+in highp vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 outColor;
+void main() {
+  vec4 c = texture(u_tex, v_uv);
+  vec3 rgb = c.a > 0.0 ? c.rgb / c.a : vec3(0.0);
+  vec3 s = mix(rgb * 12.92, 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, rgb));
+  outColor = vec4(s * c.a, c.a);
+}`;
 
 /** Uniform locations of a per-copy program (`EACH_VERT` plus any fragment stage). */
-function eachProgram(gl: WebGL2RenderingContext, program: WebGLProgram): EachProgram {
+export function eachProgram(gl: WebGL2RenderingContext, program: WebGLProgram): EachProgram {
   const u = (name: string) => gl.getUniformLocation(program, name);
   return {
     program,
@@ -287,7 +454,7 @@ function eachProgram(gl: WebGL2RenderingContext, program: WebGLProgram): EachPro
 }
 
 /** A linked program and the view size last uploaded to it, so `u_view` is only sent when it changes. */
-interface ProgramInfo {
+export interface ProgramInfo {
   program: WebGLProgram;
   view: WebGLUniformLocation | null;
   w: number;
@@ -295,7 +462,7 @@ interface ProgramInfo {
 }
 
 /** A program on the shared instance format: `ProgramInfo` plus the uniforms sprites read. */
-interface BatchProgram extends ProgramInfo {
+export interface BatchProgram extends ProgramInfo {
   linear: WebGLUniformLocation | null;
   mt: WebGLUniformLocation | null;
   snapok: WebGLUniformLocation | null;
@@ -303,19 +470,19 @@ interface BatchProgram extends ProgramInfo {
 }
 
 /** A layer's GPU copy for one context: one static instance buffer per run of up to `UNITS` images. */
-interface BuiltLayer {
+export interface BuiltLayer {
   segments: { buffer: WebGLBuffer; vao: WebGLVertexArrayObject; count: number; srcs: TextureSource[]; smooth: boolean[] }[];
 }
 
-interface CustomProgram extends BatchProgram {
-  locations: Map<string, WebGLUniformLocation | null>;
+export interface CustomProgram extends BatchProgram {
+  slots: Map<string, Slot>;
 }
 
 /** Floats per instance before the 4-byte colour. */
 const FLOATS = 13;
 const STRIDE = FLOATS * 4 + 4;
 
-interface CachedTexture {
+export interface CachedTexture {
   tex: WebGLTexture;
   /** 1 / width and ±1 / height, so UV maths multiplies instead of divides. */
   iw: number;
@@ -324,6 +491,8 @@ interface CachedTexture {
   v0: number;
   /** The host engine's texture (`borrow`): spryte samples it but never uploads to or deletes it. */
   borrowed?: true;
+  /** Lent with `lend`: kept until `invalidate`, where a borrowed texture is asked for again each frame. */
+  lent?: true;
 }
 
 /** Sources spryte uploads itself: every `TextureSource` but a render target. */
@@ -343,10 +512,17 @@ export class WebGL2Backend implements Backend {
   readonly kind = "webgl2" as const;
   readonly raw: RawContext;
   protected readonly gl: WebGL2RenderingContext;
-  private readonly capacity = 16_384;
+  protected readonly capacity = 16_384;
   private readonly data = new ArrayBuffer(this.capacity * STRIDE);
   private readonly f32 = new Float32Array(this.data);
   private readonly u32 = new Uint32Array(this.data);
+  /** `draw.sprite`'s user and user2 per instance of the pending batch, 0 where no sprite set them. Made on first use. */
+  private userData: Float32Array | undefined;
+  private userBuffer: WebGLBuffer | undefined;
+  /** A sprite in the pending batch set user values, so the batch uploads them. */
+  private userUsed = false;
+  /** Sprites carry more than the instance (a custom shader's user values, a depth): `extrasOf` stores it. */
+  protected extras = false;
   // GPU objects are recreated after a context loss, so they are not readonly.
   private instanceBuffer!: WebGLBuffer;
   private readonly textures = new Map<TextureSource, CachedTexture>();
@@ -357,30 +533,37 @@ export class WebGL2Backend implements Backend {
   /** Trilinear, for smooth draws of the textures in `mipped`. Others have no mip levels to sample. */
   private trilinear!: WebGLSampler;
   private mipped = new WeakSet<WebGLTexture>();
-  private main!: BatchProgram;
+  private gpuFormats?: Map<CompressedFormat, { unorm: number; srgb: number }>;
+  protected main!: BatchProgram;
   /** The program sprite batches draw with: `main`, or a custom shader's inside `withShader`. */
   protected active!: BatchProgram;
-  private shader: Shader | null = null;
+  protected shader: Shader | null = null;
   private readonly customs = new Map<Shader, CustomProgram>();
   /** Custom shaders compiled for per-copy sprites, so effects keep the instanced path. */
   private readonly eachCustoms = new Map<Shader, EachCustom>();
   protected vao!: WebGLVertexArrayObject;
   private quadBuffer!: WebGLBuffer;
   private copyPipe!: CopyPipeline;
-  private each!: EachPipeline;
+  protected each!: EachPipeline;
   /** Made on the first shape, so apps that draw none never build them. */
-  private shapePipe: ShapePipeline | undefined;
-  private shapes: ShapeBuffer | undefined;
+  protected shapePipe: ShapePipeline | undefined;
+  protected shapes: ShapeBuffer | undefined;
   private stagingScale = new Float32Array(0);
   private stagingRot = new Float32Array(0);
+  private stagingUser = new Float32Array(0);
+  private stagingUser2 = new Float32Array(0);
   private stagingFrame = new Float32Array(0);
   private staging = new Float32Array(0);
-  private readonly targets = new Map<RenderTarget, { fbo: WebGLFramebuffer; cached: CachedTexture }>();
+  protected readonly targets = new Map<RenderTarget, { fbo: WebGLFramebuffer; cached: CachedTexture }>();
   /** Where drawing goes: a render target, or null for the canvas. */
   protected target: RenderTarget | null = null;
   /** Height in pixels of the current destination, for flipping scissor rectangles. */
   protected outH = 1;
   private viewW = 1;
+  /** Bumped when the context is restored, so GL objects made outside the backend (`external`) are made again. */
+  private generation = 0;
+  /** Frees GL objects made outside the backend, on `dispose()`. */
+  private readonly releases = new Set<() => void>();
   private viewH = 1;
   /** True between webglcontextlost and webglcontextrestored: drawing is skipped. */
   protected lost = false;
@@ -399,6 +582,8 @@ export class WebGL2Backend implements Backend {
     this.layers = new WeakMap();
     this.textures.clear();
     this.targets.clear();
+    this.out = undefined;
+    this.present = undefined;
     this.target = null;
     this.lastSrc = null;
     this.last = undefined;
@@ -407,6 +592,8 @@ export class WebGL2Backend implements Backend {
     this.sprites = false;
     this.armed = false;
     this.setup();
+    this.generation++;
+    this.releases.clear();
     this.lost = false;
     if (shader) this.setShader(shader);
   };
@@ -417,7 +604,17 @@ export class WebGL2Backend implements Backend {
   private lastSmooth = false;
   private lastSrc: TextureSource | null = null;
   private last: CachedTexture | undefined;
-  private count = 0;
+  protected count = 0;
+
+  /**
+   * Remember `t` as the texture for `src`, the one-entry cache behind the fast path. An image still loading gets
+   * the white placeholder from `texture()`; that pairing is never remembered, or the image would keep drawing
+   * as a white box after it loads (until something else reset the cache).
+   */
+  private remember(src: TextureSource | null, t: CachedTexture): void {
+    this.lastSrc = t === this.white && src !== null ? null : src;
+    this.last = t;
+  }
   /** True when the pending batch holds sprites, which read the batch's transform `bm` and `unitInfo`. */
   private sprites = false;
   private readonly bm: Matrix = [1, 0, 0, 1, 0, 0];
@@ -452,16 +649,27 @@ export class WebGL2Backend implements Backend {
     gl.canvas.addEventListener("webglcontextrestored", this.onRestored);
   }
 
+  /**
+   * Rendering to half floats needs an extension in WebGL2. `getExtension` also turns it on, and a restored context
+   * starts with it off again, so this asks each time a target is made rather than caching.
+   */
+  supportsTarget(format: TargetFormat): boolean {
+    if (format === "rgba8") return true;
+    const gl = this.gl;
+    return !!(gl.getExtension("EXT_color_buffer_float") ?? gl.getExtension("EXT_color_buffer_half_float"));
+  }
+
   /** True while the GPU context is lost (e.g. a mobile tab was backgrounded or the driver reset). */
   get contextLost(): boolean {
     return this.lost;
   }
 
   /** Create program, buffers and the white texture. Runs at start and after a context restore. */
-  private setup(): void {
+  protected setup(): void {
     const gl = this.gl;
     this.outH = gl.drawingBufferHeight;
     const program = link(gl, VERT, FRAG);
+    this.userBuffer = undefined;
     this.main = batchProgram(gl, program);
     this.active = this.main;
     this.shader = null;
@@ -498,11 +706,11 @@ export class WebGL2Backend implements Backend {
 
     gl.enable(gl.BLEND);
     this.applyBlend();
-    const pixel = new Uint8Array([255, 255, 255, 255]);
+    const opaque = new Uint8Array([255, 255, 255, 255]);
     const whiteTex = gl.createTexture();
     if (!whiteTex) throw new Error("WebGL2: could not create texture");
     gl.bindTexture(gl.TEXTURE_2D, whiteTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, opaque);
     this.white = { tex: whiteTex, iw: 1, ih: 1, v0: 0 };
     this.wrap();
     this.nearest = sampler(gl, gl.NEAREST);
@@ -518,24 +726,103 @@ export class WebGL2Backend implements Backend {
 
   begin(clear: number | null, width: number, height: number): void {
     if (this.lost) return;
-    const gl = this.gl;
+    // A frame that threw before end() left its batch pending. Drop it before anything below can flush it,
+    // or it would be drawn on top of this frame (with texture units that may no longer be bound).
+    this.count = 0;
+    this.unitCount = 0;
+    this.sprites = false;
+    this.armed = false;
+    if (this.shapes) {
+      this.shapes.count = 0;
+      this.shapes.icount = 0;
+    }
     this.target = null;
+    this.clip = null;
     this.bindOutput();
     if (this.active !== this.main) this.setShader(null);
     this.viewW = width;
     this.viewH = height;
-    if (clear !== null) {
-      // The canvas is premultiplied, so a see-through clear colour is premultiplied too (opaque colours are unchanged).
-      const a = (clear & 0xff) / 255;
-      gl.clearColor(((clear >>> 24) / 255) * a, (((clear >>> 16) & 0xff) / 255) * a, (((clear >>> 8) & 0xff) / 255) * a, a);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-    }
+    if (clear !== null) this.clearTo(clear);
     this.submitted = 0;
   }
 
-  /** The frame's destination: the canvas. Shared mode draws into the host's framebuffer instead. */
+  /** Clear the bound destination. The canvas is premultiplied, so a see-through clear colour is premultiplied too. */
+  protected clearTo(clear: number): void {
+    const gl = this.gl;
+    const a = (clear & 0xff) / 255;
+    const ch = this.linearOut ? byteToLinear : (b: number) => b / 255;
+    gl.clearColor(ch(clear >>> 24) * a, ch((clear >>> 16) & 0xff) * a, ch((clear >>> 8) & 0xff) * a, a);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+
+  /** True under `blendSpace: "linear"`: drawing goes to an sRGB framebuffer and `end()` copies it to the canvas. */
+  protected get linearOut(): boolean {
+    return linearContexts.has(this.gl);
+  }
+
+  /** The sRGB framebuffer linear mode draws into, sized to the canvas, and the program that copies it out. */
+  protected out: { fbo: WebGLFramebuffer; tex: WebGLTexture; w: number; h: number } | undefined;
+  private present: { program: WebGLProgram; vao: WebGLVertexArrayObject } | undefined;
+
+  /** The frame's destination: the canvas, or in linear mode the sRGB framebuffer. Shared mode draws into the host's. */
   protected outputFramebuffer(): WebGLFramebuffer | null {
-    return null;
+    if (!this.linearOut) return null;
+    const gl = this.gl;
+    const w = gl.drawingBufferWidth;
+    const h = gl.drawingBufferHeight;
+    if (this.out && this.out.w === w && this.out.h === h) return this.out.fbo;
+    if (this.out) {
+      gl.deleteFramebuffer(this.out.fbo);
+      gl.deleteTexture(this.out.tex);
+    }
+    const tex = gl.createTexture();
+    const fbo = gl.createFramebuffer();
+    if (!tex || !fbo) throw new Error("WebGL2: could not create the linear-light framebuffer");
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.SRGB8_ALPHA8, w, h);
+    this.wrap();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    this.out = { fbo, tex, w, h };
+    // Not left on unit 0: the frame draws into this texture, and sampling it meanwhile is a feedback loop (#118).
+    gl.bindTexture(gl.TEXTURE_2D, this.white.tex);
+    // Unit 0 no longer holds what the batch bound there; drop the batch's record of it.
+    this.units[0] = null;
+    this.lastSrc = null;
+    return fbo;
+  }
+
+  /** Linear mode: copy the sRGB framebuffer to the canvas, encoding linear light back to sRGB bytes. */
+  private presentOut(): void {
+    const gl = this.gl;
+    const out = this.out;
+    if (!out) return;
+    if (!this.present) {
+      const program = link(gl, PRESENT_VERT, PRESENT_FRAG, "spryte linear-light present");
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuffer);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      this.present = { program, vao };
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, out.w, out.h);
+    gl.disable(gl.BLEND);
+    gl.useProgram(this.present.program);
+    gl.bindVertexArray(this.present.vao);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, out.tex);
+    gl.bindSampler(0, this.nearest);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    // The next frame draws into out.tex again: it can't stay bound (#118).
+    gl.bindTexture(gl.TEXTURE_2D, this.white.tex);
+    gl.enable(gl.BLEND);
+    gl.useProgram(this.active.program);
+    gl.bindVertexArray(this.vao);
+    this.units[0] = null;
+    this.lastSrc = null;
   }
 
   /** Bind the frame's destination with the viewport sized to it. */
@@ -558,18 +845,17 @@ export class WebGL2Backend implements Backend {
     smooth: boolean,
   ): void {
     if (this.lost) return;
-    // Custom effects run in the sprite program, so they end a mixed shape batch.
-    if (this.shader && this.shapes && this.shapes.count > 0) this.flushShapes();
+    // Custom effects run in the sprite program, and a depth's in its own stream, so they end a mixed shape batch.
+    if (this.extras && this.shapes && this.shapes.count > 0) this.flushShapes();
     // Fast path: consecutive draws from the same source skip the texture lookup.
     if (src !== null && src === this.target) throw new Error("spryte: can't draw a render target into itself");
     const t = src === null ? this.white : src === this.lastSrc && this.last ? this.last : this.texture(src);
     const sameAsLast = t === this.last;
-    this.lastSrc = src;
-    this.last = t;
+    this.remember(src, t);
     if (this.count === this.capacity) this.flush();
     const unit = this.unitFor(t, smooth, sameAsLast, src);
     const shapes = this.shapes;
-    if (shapes && shapes.count > 0 && !this.shader) {
+    if (shapes && shapes.count > 0 && !this.extras) {
       // Shapes pending: join their batch instead of breaking it.
       shapes.sprite(
         m,
@@ -610,32 +896,46 @@ export class WebGL2Backend implements Backend {
     const sy = (o.scaleY ?? 1) * (o.flipY ? -1 : 1);
     const r = o.rotation ?? 0;
     const flash = o.flash ?? 0;
-    if (this.armed && ver === this.bver && this.count < this.capacity) {
-      const src = fr.image;
-      const us = this.unitSrc;
-      const sm = this.unitSmooth;
-      for (let i = 0; i < this.unitCount; i++)
-        if (us[i] === src && sm[i] === smooth) {
-          this.write(i, m, fr, x, y, ox, oy, sx, sy, r, color, flash, smooth);
-          return;
-        }
+    // biome-ignore lint/suspicious/noConfusingLabels: one exit for both write paths keeps this inside V8's 460-byte inlining budget.
+    written: {
+      if (this.armed && ver === this.bver && this.count < this.capacity) {
+        const src = fr.image;
+        const us = this.unitSrc;
+        const sm = this.unitSmooth;
+        for (let i = 0; i < this.unitCount; i++)
+          if (us[i] === src && sm[i] === smooth) {
+            this.write(i, m, fr, x, y, ox, oy, sx, sy, r, color, flash, smooth);
+            break written;
+          }
+      }
+      this.place(m, fr, x, y, ox, oy, sx, sy, r, color, flash, smooth);
+      const bm = this.bm;
+      this.armed =
+        this.sprites &&
+        !(this.shapes && this.shapes.count > 0) &&
+        m[0] === bm[0] &&
+        m[1] === bm[1] &&
+        m[2] === bm[2] &&
+        m[3] === bm[3] &&
+        m[4] === bm[4] &&
+        m[5] === bm[5];
+      this.bver = ver;
     }
-    this.place(m, fr, x, y, ox, oy, sx, sy, r, color, flash, smooth);
-    const bm = this.bm;
-    this.armed =
-      this.sprites &&
-      !(this.shapes && this.shapes.count > 0) &&
-      m[0] === bm[0] &&
-      m[1] === bm[1] &&
-      m[2] === bm[2] &&
-      m[3] === bm[3] &&
-      m[4] === bm[4] &&
-      m[5] === bm[5];
-    this.bver = ver;
+    if (this.extras) this.extrasOf(o);
+  }
+
+  /** Store `o.user` and `o.user2`, when set, for the instance just written under a custom shader. */
+  protected extrasOf(o: SpriteDrawOptions): void {
+    if ((o.user === undefined && o.user2 === undefined) || this.lost || this.count === 0) return;
+    this.userData ??= new Float32Array(this.capacity * 2);
+    const i = (this.count - 1) * 2;
+    this.userData[i] = o.user ?? 0;
+    this.userData[i + 1] = o.user2 ?? 0;
+    this.userUsed = true;
   }
 
   /** Layers' GPU copies on this context; a lost context drops them all, and they're built again from the layer. */
-  private layers = new WeakMap<Layer, BuiltLayer>();
+  protected layers = new WeakMap<Layer, BuiltLayer>();
 
   replay(layer: Layer, m: Matrix): boolean {
     if (this.lost) return true;
@@ -688,7 +988,7 @@ export class WebGL2Backend implements Backend {
    * `SNAP` set where `write()` would round, so the shader rounds after the replay transform. Undefined when a
    * sprite was recorded under a scale, rotation or skew (`Draw` then replays the calls one by one).
    */
-  private buildLayer(layer: Layer): BuiltLayer | undefined {
+  protected buildLayer(layer: Layer): BuiltLayer | undefined {
     const items = layer.items;
     for (const it of items) if (it.m[0] !== 1 || it.m[1] !== 0 || it.m[2] !== 0 || it.m[3] !== 1) return undefined;
     const gl = this.gl;
@@ -792,13 +1092,13 @@ export class WebGL2Backend implements Backend {
     // A sprite under a different transform than the batch's, or joining pending shapes, goes as a quad: same batch.
     if (
       (this.sprites && (m[0] !== bm[0] || m[1] !== bm[1] || m[2] !== bm[2] || m[3] !== bm[3] || m[4] !== bm[4] || m[5] !== bm[5])) ||
-      (shapes && shapes.count > 0 && !this.shader)
+      (shapes && shapes.count > 0 && !this.extras)
     ) {
       const q = this.fallback;
       placeAt(m, fr.w, fr.h, x, y, ox, oy, sx, sy, r, q);
       if (!smooth && q[1] === 0 && q[2] === 0) {
-        q[4] = Math.round(q[4]);
-        q[5] = Math.round(q[5]);
+        q[4] = pixel(q[4]);
+        q[5] = pixel(q[5]);
       }
       this.quad(q, fr.image, fr.x, fr.y, fr.w, fr.h, color, flash, smooth);
       return;
@@ -809,8 +1109,7 @@ export class WebGL2Backend implements Backend {
     if (src === this.target) throw new Error("spryte: can't draw a render target into itself");
     const t = src === this.lastSrc && this.last ? this.last : this.texture(src);
     const sameAsLast = t === this.last;
-    this.lastSrc = src;
-    this.last = t;
+    this.remember(src, t);
     if (this.count === this.capacity) this.flush();
     const unit = this.unitFor(t, smooth, sameAsLast, src);
     if (!this.sprites) {
@@ -843,8 +1142,8 @@ export class WebGL2Backend implements Backend {
       // Unrotated pixel art: whole pixels, rounded here in double precision as quad callers do.
       const lx = sx * (-ox * fr.w) + x;
       const ly = sy * (-oy * fr.h) + y;
-      f32[f] = Math.round(m[0] * lx + m[4]);
-      f32[f + 1] = Math.round(m[3] * ly + m[5]);
+      f32[f] = pixel(m[0] * lx + m[4]);
+      f32[f + 1] = pixel(m[3] * ly + m[5]);
       flags += PLACED;
     } else {
       f32[f] = x;
@@ -913,8 +1212,7 @@ export class WebGL2Backend implements Backend {
     this.flush();
     const gl = this.gl;
     const tex = src === this.lastSrc && this.last ? this.last : this.texture(src);
-    this.lastSrc = src;
-    this.last = tex;
+    this.remember(src, tex);
     const c = this.copyPipe;
     gl.useProgram(c.program);
     gl.bindVertexArray(c.vao);
@@ -945,6 +1243,78 @@ export class WebGL2Backend implements Backend {
     gl.bindVertexArray(this.vao);
   }
 
+  foreign(run: (raw: RawContext) => void): void {
+    if (this.lost) return;
+    // Draw order: everything queued so far goes first.
+    this.flush();
+    const gl = this.gl;
+    // Sampler objects override texture parameters: unbound, the caller's own filtering applies.
+    for (let i = 0; i < UNITS; i++) gl.bindSampler(i, null);
+    run(this.raw);
+    this.submitted++;
+    this.rebind();
+    if (this.target) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.targetStore(this.target).fbo);
+      gl.viewport(0, 0, this.target.width, this.target.height);
+      this.outH = this.target.height;
+    } else this.bindOutput();
+    this.applyClip(this.clip);
+    // The caller may have rebound any texture unit.
+    this.lastSrc = null;
+    this.last = undefined;
+  }
+
+  /**
+   * Bind again the state spryte assumes between draws, after other code used the context: program, vertex array,
+   * blend, the tests spryte keeps off, colour mask, unpack parameters and texture unit 0. Not the destination or
+   * the scissor.
+   */
+  protected rebind(): void {
+    const gl = this.gl;
+    gl.useProgram(this.active.program);
+    gl.bindVertexArray(this.vao);
+    gl.enable(gl.BLEND);
+    gl.blendEquation(gl.FUNC_ADD);
+    this.applyBlend();
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+    gl.disable(gl.RASTERIZER_DISCARD);
+    this.stencil();
+    gl.colorMask(true, true, true, true);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+    gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  /** spryte never uses the stencil buffer: its test stays off. Shared mode keeps the host's instead. */
+  protected stencil(): void {
+    this.gl.disable(this.gl.STENCIL_TEST);
+  }
+
+  external(run: (gl: WebGL2RenderingContext, at: ExternalContext) => void): void {
+    if (this.lost) return;
+    // Draw order: everything queued so far goes first.
+    this.flush();
+    const gl = this.gl;
+    run(gl, {
+      width: this.viewW,
+      height: this.viewH,
+      generation: this.generation,
+      link: (vertex, fragment, label) => link(gl, vertex, fragment, label),
+      release: (free) => this.releases.add(free),
+    });
+    this.submitted++;
+    gl.useProgram(this.active.program);
+    gl.bindVertexArray(this.vao);
+  }
+
   copies(c: CopySpec): void {
     if (this.lost || c.count <= 0) return;
     if (c.mixed) {
@@ -963,8 +1333,7 @@ export class WebGL2Backend implements Backend {
     this.flush();
     const gl = this.gl;
     const tex = src === this.lastSrc && this.last ? this.last : this.texture(src);
-    this.lastSrc = src;
-    this.last = tex;
+    this.remember(src, tex);
     const p = this.each;
     const shader = this.shader;
     const prog: EachProgram = shader ? this.eachCustom(shader) : p;
@@ -999,6 +1368,8 @@ export class WebGL2Backend implements Backend {
     for (const [loc, field, rest, staging] of [
       [2, e.scale, 1, "stagingScale"],
       [3, e.rotation, 0, "stagingRot"],
+      [7, e.user, 0, "stagingUser"],
+      [8, e.user2, 0, "stagingUser2"],
     ] as const) {
       if (field === undefined) {
         gl.disableVertexAttribArray(loc);
@@ -1007,7 +1378,7 @@ export class WebGL2Backend implements Backend {
         gl.bindBuffer(gl.ARRAY_BUFFER, p.buffers[0] as WebGLBuffer);
         gl.vertexAttribPointer(loc, 1, gl.FLOAT, false, bytes, field * 4);
         gl.enableVertexAttribArray(loc);
-      } else this.attribute(loc, 1, p.buffers[loc - 1] as WebGLBuffer, field, n, staging);
+      } else this.attribute(loc, 1, p.buffers[loc === 7 ? 5 : loc === 8 ? 6 : loc - 1] as WebGLBuffer, field, n, staging);
     }
     const color = e.color;
     if (color === undefined) {
@@ -1062,7 +1433,7 @@ export class WebGL2Backend implements Backend {
     buffer: WebGLBuffer,
     data: ArrayLike<number>,
     length: number,
-    staging: "staging" | "stagingScale" | "stagingRot",
+    staging: "staging" | "stagingScale" | "stagingRot" | "stagingUser" | "stagingUser2",
   ): void {
     const gl = this.gl;
     let out: Float32Array;
@@ -1088,6 +1459,15 @@ export class WebGL2Backend implements Backend {
   setClip(rect: ClipRect | null): void {
     if (this.lost) return;
     this.flush();
+    this.clip = rect;
+    this.applyClip(rect);
+  }
+
+  /** The current `setClip` rectangle, so `foreign` can set the scissor again after code that changed it. */
+  protected clip: ClipRect | null = null;
+
+  /** Set the scissor for `rect` (null: none) on the bound destination. */
+  protected applyClip(rect: ClipRect | null): void {
     const gl = this.gl;
     if (!rect) {
       gl.disable(gl.SCISSOR_TEST);
@@ -1101,17 +1481,24 @@ export class WebGL2Backend implements Backend {
   end(): void {
     this.flush();
     this.gl.disable(this.gl.SCISSOR_TEST);
+    if (this.linearOut && !this.lost) this.presentOut();
   }
 
   resize(): void {
     // The viewport is set from drawingBufferWidth/Height at the start of each frame.
   }
 
-  lend(key: TextureSource, tex: WebGLTexture, w: number, h: number): void {
+  lend(key: TextureSource, tex: WebGLTexture, w: number, h: number, flipY: boolean): void {
     const cached = this.textures.get(key);
-    if (cached?.tex === tex && cached.iw === 1 / w && cached.ih === 1 / h) return;
-    this.textures.set(key, { tex, iw: 1 / w, ih: 1 / h, v0: 0, borrowed: true });
-    if (this.lastSrc === key) this.lastSrc = null;
+    const ih = flipY ? -1 / h : 1 / h;
+    if (cached?.tex === tex && cached.iw === 1 / w && cached.ih === ih) return;
+    // The pending batch may hold the old texture or size for this key.
+    if (cached) this.flush();
+    this.textures.set(key, { tex, iw: 1 / w, ih, v0: flipY ? 1 : 0, borrowed: true, lent: true });
+    if (this.lastSrc === key) {
+      this.lastSrc = null;
+      this.last = undefined;
+    }
   }
 
   update(dst: TextureSource, x: number, y: number, from: HTMLCanvasElement | OffscreenCanvas, w: number, h: number): void {
@@ -1123,7 +1510,7 @@ export class WebGL2Backend implements Backend {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, cached.tex);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, !isStraight(dst));
     if (from.width === w && from.height === h) gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, gl.RGBA, gl.UNSIGNED_BYTE, from);
     else gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, from);
     if (this.mipped.has(cached.tex)) gl.generateMipmap(gl.TEXTURE_2D);
@@ -1138,12 +1525,17 @@ export class WebGL2Backend implements Backend {
     this.flush();
     if (!cached.borrowed) this.gl.deleteTexture(cached.tex);
     this.textures.delete(src);
-    if (this.lastSrc === src) this.lastSrc = null;
+    if (this.lastSrc === src) {
+      this.lastSrc = null;
+      this.last = undefined;
+    }
   }
 
   /** Release every GPU object this backend created, so renderers can be created and destroyed repeatedly. */
   dispose(): void {
     const gl = this.gl;
+    if (!this.lost) for (const release of this.releases) release();
+    this.releases.clear();
     gl.canvas.removeEventListener("webglcontextlost", this.onLost);
     gl.canvas.removeEventListener("webglcontextrestored", this.onRestored);
     if (!this.lost) {
@@ -1185,13 +1577,32 @@ export class WebGL2Backend implements Backend {
     this.flush();
     // Compile before changing any state: a shader that fails to compile throws and leaves the renderer as it was.
     const next = this.lost ? null : shader ? this.custom(shader) : this.main;
+    // Values set before the shader was compiled are checked now, also before any state changes.
+    if (shader && next)
+      try {
+        this.checkAll(shader, next as CustomProgram, this.target);
+      } catch (e) {
+        this.gl.useProgram(this.active.program);
+        throw e;
+      }
     if (this.shader) this.shader.onChange = undefined;
     this.shader = shader;
+    this.extras = shader !== null;
     if (!next) return;
     this.active = next;
     this.gl.useProgram(next.program);
-    // Uniform changes flush the batch drawn with the old values first.
-    if (shader) shader.onChange = () => this.flush();
+    // Uniform changes are checked, then flush the batch drawn with the old values first.
+    if (shader)
+      shader.onChange = (name, value) => {
+        checkUniform(this.gl, next as CustomProgram, this.target, name, value);
+        this.flush();
+      };
+  }
+
+  /** Throw if any of `shader`'s values can't go in `p`'s uniforms while drawing into `target`. */
+  private checkAll(shader: Shader, p: CustomProgram, target: RenderTarget | null): void {
+    for (const [name, value] of shader.uniforms) checkUniform(this.gl, p, target, name, value);
+    for (const [name, { source }] of shader.textures) checkUniform(this.gl, p, target, name, source);
   }
 
   setTarget(target: RenderTarget | null, clear: number | null, width: number, height: number): void {
@@ -1199,22 +1610,27 @@ export class WebGL2Backend implements Backend {
       this.target = target;
       return;
     }
+    // A custom shader can't sample the target it draws into.
+    if (this.shader) this.checkAll(this.shader, this.active as CustomProgram, target);
     this.flush();
     const gl = this.gl;
     if (target) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.targetStore(target).fbo);
       gl.viewport(0, 0, target.width, target.height);
       this.outH = target.height;
+      // The target's texture may still be bound to a unit: by the batch that last drew it, a copy, a layer or its
+      // own creation. Every program samples all the units, so the next draw would read the texture it writes, a
+      // feedback loop WebGL rejects (#118). Only some of those bindings are tracked: rebind them all.
+      const white = this.white.tex;
+      for (let i = UNITS - 1; i >= 0; i--) {
+        gl.activeTexture(gl.TEXTURE0 + i);
+        gl.bindTexture(gl.TEXTURE_2D, white);
+      }
     } else this.bindOutput();
     this.target = target;
     this.viewW = width;
     this.viewH = height;
-    if (clear !== null) {
-      // Premultiplied, like begin().
-      const a = (clear & 0xff) / 255;
-      gl.clearColor(((clear >>> 24) / 255) * a, (((clear >>> 16) & 0xff) / 255) * a, (((clear >>> 8) & 0xff) / 255) * a, a);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-    }
+    if (clear !== null) this.clearTo(clear);
   }
 
   disposeTarget(target: RenderTarget): void {
@@ -1235,7 +1651,7 @@ export class WebGL2Backend implements Backend {
   }
 
   /** A target's framebuffer and texture, created on first use. */
-  private targetStore(target: RenderTarget): { fbo: WebGLFramebuffer; cached: CachedTexture } {
+  protected targetStore(target: RenderTarget): { fbo: WebGLFramebuffer; cached: CachedTexture } {
     let store = this.targets.get(target);
     if (store) return store;
     const gl = this.gl;
@@ -1247,7 +1663,14 @@ export class WebGL2Backend implements Backend {
     if (!tex || !fbo) throw new Error("WebGL2: could not create a render target");
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, target.width, target.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    if (target.format === "rgba16f" && this.supportsTarget("rgba16f")) {
+      // Half floats hold linear values as written, so they need no sRGB storage under linear blending.
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, target.width, target.height, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    } else {
+      // Linear mode keeps colour targets in sRGB too, so blending into them is in linear light; data targets stay raw.
+      const format = this.linearOut && !isData(target) ? gl.SRGB8_ALPHA8 : gl.RGBA;
+      gl.texImage2D(gl.TEXTURE_2D, 0, format, target.width, target.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
     this.wrap();
     const previous = this.target ? (this.targets.get(this.target)?.fbo ?? null) : this.outputFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
@@ -1292,6 +1715,8 @@ export class WebGL2Backend implements Backend {
       [3, 1],
       [4, 1],
       [5, 4],
+      [7, 1],
+      [8, 1],
     ] as const) {
       const b = gl.createBuffer();
       if (!b) throw new Error("WebGL2: could not create buffer");
@@ -1302,6 +1727,7 @@ export class WebGL2Backend implements Backend {
       gl.vertexAttribDivisor(loc, 1);
     }
     // The frame buffer interleaves uv (location 5) and size (location 6): 6 floats per copy.
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffers[4] as WebGLBuffer);
     gl.vertexAttribPointer(5, 4, gl.FLOAT, false, 24, 0);
     gl.vertexAttribPointer(6, 2, gl.FLOAT, false, 24, 16);
     gl.vertexAttribDivisor(6, 1);
@@ -1309,7 +1735,7 @@ export class WebGL2Backend implements Backend {
   }
 
   /** A custom shader's effect compiled against the per-copy vertex stage, on first use. */
-  private eachCustom(shader: Shader): EachCustom {
+  protected eachCustom(shader: Shader): EachCustom {
     let p = this.eachCustoms.get(shader);
     if (p) return p;
     const gl = this.gl;
@@ -1317,7 +1743,7 @@ export class WebGL2Backend implements Backend {
     const program = link(gl, EACH_VERT, `${EACH_FRAG_HEADER}#line 1\n${shader.source}\n${EACH_FRAG_MAIN}`, "custom shader");
     gl.useProgram(program);
     gl.uniform1i(gl.getUniformLocation(program, "u_tex"), 0);
-    p = { ...eachProgram(gl, program), locations: new Map() };
+    p = { ...eachProgram(gl, program), slots: this.slotsOf(program) };
     this.eachCustoms.set(shader, p);
     return p;
   }
@@ -1395,15 +1821,14 @@ export class WebGL2Backend implements Backend {
     if (this.count > 0) this.flush();
     const t = src === this.lastSrc && this.last ? this.last : this.texture(src);
     const sameAsLast = t === this.last;
-    this.lastSrc = src;
-    this.last = t;
+    this.remember(src, t);
     // May flush a batch with all units taken; nothing of this mesh is written yet.
     const unit = this.unitFor(t, smooth, sameAsLast, src);
     this.shapes ??= new triangles();
     this.shapes.mesh(m, xy, uv, indices, icount, sx * t.iw, t.v0 + sy * t.ih, t.iw, t.ih, bytes(color), flash, unit);
   }
 
-  private flushShapes(): void {
+  protected flushShapes(): void {
     const s = this.shapes;
     if (!s || s.count === 0) return;
     if (this.lost) {
@@ -1437,7 +1862,7 @@ export class WebGL2Backend implements Backend {
     gl.bindVertexArray(this.vao);
   }
 
-  private shapePipeline(): ShapePipeline {
+  protected shapePipeline(): ShapePipeline {
     const gl = this.gl;
     const program = link(gl, SHAPE_VERT, FRAG, "shape");
     gl.useProgram(program);
@@ -1464,6 +1889,8 @@ export class WebGL2Backend implements Backend {
   protected flush(): void {
     this.flushShapes();
     if (this.lost || this.count === 0) {
+      if (this.userUsed) this.userData?.fill(0);
+      this.userUsed = false;
       this.count = 0;
       this.unitCount = 0;
       this.armed = false;
@@ -1471,12 +1898,14 @@ export class WebGL2Backend implements Backend {
       return;
     }
     const gl = this.gl;
+    const p = this.active;
+    // Before the batch's units: the first use of a shader texture uploads it through unit 0.
+    if (this.shader) this.syncUniforms(this.shader, p as CustomProgram);
     for (let i = 0; i < this.unitCount; i++) {
       gl.activeTexture(gl.TEXTURE0 + i);
       gl.bindTexture(gl.TEXTURE_2D, this.units[i] ?? null);
       gl.bindSampler(i, this.samplerFor(this.units[i], this.unitSmooth[i] === true));
     }
-    const p = this.active;
     this.syncView(p);
     if (this.sprites) {
       const bm = this.bm;
@@ -1492,60 +1921,118 @@ export class WebGL2Backend implements Backend {
       gl.uniform3fv(p.texinfo, info);
       this.sprites = false;
     }
-    if (this.shader) this.syncUniforms(this.shader, p as CustomProgram);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.f32, 0, this.count * (STRIDE / 4));
+    // Fresh storage for every batch, as the other streamed buffers get. Rewriting the start of the buffer with
+    // bufferSubData made the GPU finish the frame's earlier batches first: on a Mali-G715 phone, 200 batch breaks
+    // took 253 ms a frame that way and 16.8 ms (the display's refresh) this way. Writing each batch further along
+    // the same buffer was worse still (1.6 s), so it's a new allocation each time.
+    gl.bufferData(gl.ARRAY_BUFFER, this.f32, gl.STREAM_DRAW, 0, this.count * (STRIDE / 4));
+    const user = this.userUsed ? this.userData : undefined;
+    if (user) {
+      this.userBuffer ??= this.createUserBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.userBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER, user, gl.STREAM_DRAW, 0, this.count * 2);
+      gl.enableVertexAttribArray(USER_LOC);
+      // Disabled, the attribute reads the context-wide constant, which other programs on this context may have set.
+    } else if (this.shader) gl.vertexAttrib2f(USER_LOC, 0, 0);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.count);
+    if (user) {
+      gl.disableVertexAttribArray(USER_LOC);
+      user.fill(0, 0, this.count * 2);
+      this.userUsed = false;
+    }
     this.submitted++;
     this.count = 0;
     this.unitCount = 0;
     this.armed = false;
   }
 
+  /** The buffer behind `USER_LOC` in the batch VAO, which must be bound. */
+  private createUserBuffer(): WebGLBuffer {
+    const gl = this.gl;
+    const b = gl.createBuffer();
+    if (!b) throw new Error("WebGL2: could not create instance buffer");
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, this.capacity * 8, gl.DYNAMIC_DRAW);
+    gl.vertexAttribPointer(USER_LOC, 2, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribDivisor(USER_LOC, 1);
+    return b;
+  }
+
   /** Upload `u_view` to a program if the destination size changed since it last drew. The program must be bound. */
-  private syncView(p: ProgramInfo): void {
+  protected syncView(p: ProgramInfo): void {
     if (p.w === this.viewW && p.h === this.viewH) return;
     this.gl.uniform2f(p.view, this.viewW, this.viewH);
     p.w = this.viewW;
     p.h = this.viewH;
   }
 
-  private syncUniforms(shader: Shader, p: { program: WebGLProgram; locations: Map<string, WebGLUniformLocation | null> }): void {
+  /**
+   * Upload a custom shader's uniforms and bind its textures. The program must be bound. Call it before binding the
+   * batch's own units: uploading a texture on first use goes through unit 0. Values were checked (`checkUniform`)
+   * when set or when the shader or target changed, so this never throws mid-flush; anything else is skipped.
+   */
+  private syncUniforms(shader: Shader, p: { program: WebGLProgram; slots: Map<string, Slot> }): void {
     const gl = this.gl;
     for (const [name, value] of shader.uniforms) {
-      let loc = p.locations.get(name);
-      if (loc === undefined) {
-        loc = gl.getUniformLocation(p.program, name);
-        p.locations.set(name, loc);
-      }
-      if (loc === null) continue; // unused uniforms are optimised away by the compiler
+      const slot = slotFor(gl, p, name);
+      // Unused uniforms are optimised away by the compiler: nothing to set.
+      if (slot.loc === null) continue;
+      const loc = slot.loc;
       if (typeof value === "number") gl.uniform1f(loc, value);
-      else if (value.length === 2) gl.uniform2f(loc, value[0], value[1]);
-      else if (value.length === 3) gl.uniform3f(loc, value[0], value[1], value[2]);
-      else gl.uniform4f(loc, value[0], value[1], value[2], value[3]);
+      else if (isArrayValue(slot, value)) {
+        const per = floatsPer(gl, slot.type);
+        if (per === 1) gl.uniform1fv(loc, value);
+        else if (per === 2) gl.uniform2fv(loc, value);
+        else if (per === 3) gl.uniform3fv(loc, value);
+        else if (per === 4) gl.uniform4fv(loc, value);
+      } else if (value.length === 2) gl.uniform2f(loc, value[0] as number, value[1] as number);
+      else if (value.length === 3) gl.uniform3f(loc, value[0] as number, value[1] as number, value[2] as number);
+      else gl.uniform4f(loc, value[0] as number, value[1] as number, value[2] as number, value[3] as number);
+    }
+    for (const [name, { source, smooth }] of shader.textures) {
+      const slot = slotFor(gl, p, name);
+      if (slot.loc === null || slot.unit < 0 || source === this.target) continue;
+      const t = this.texture(source);
+      gl.activeTexture(gl.TEXTURE0 + slot.unit);
+      gl.bindTexture(gl.TEXTURE_2D, t.tex);
+      gl.bindSampler(slot.unit, this.samplerFor(t.tex, smooth));
     }
   }
 
-  private custom(shader: Shader): CustomProgram {
+  protected custom(shader: Shader): CustomProgram {
     let p = this.customs.get(shader);
     if (p) return p;
     const gl = this.gl;
     // #line makes compile errors point at lines in the user's source.
-    const program = link(gl, VERT, `${FRAG_HEADER}#line 1\n${shader.source}\n${FRAG_MAIN}`, "custom shader");
+    const program = link(gl, CUSTOM_VERT, `${CUSTOM_FRAG_HEADER}#line 1\n${shader.source}\n${FRAG_MAIN}`, "custom shader");
     gl.useProgram(program);
     gl.uniform1iv(
       gl.getUniformLocation(program, "u_tex"),
       Array.from({ length: UNITS }, (_, i) => i),
     );
-    p = { ...batchProgram(gl, program), locations: new Map() };
+    p = { ...batchProgram(gl, program), slots: this.slotsOf(program) };
     this.customs.set(shader, p);
     return p;
   }
 
-  private texture(src: TextureSource): CachedTexture {
+  /** `customSlots` for a custom program just bound. If it throws, the program goes and the active one is bound again. */
+  protected slotsOf(program: WebGLProgram): Map<string, Slot> {
+    try {
+      return customSlots(this.gl, program);
+    } catch (e) {
+      this.gl.useProgram(this.active.program);
+      this.gl.deleteProgram(program);
+      throw e;
+    }
+  }
+
+  protected texture(src: TextureSource): CachedTexture {
     const hit = this.textures.get(src);
     if (hit) return hit;
     if (src instanceof RenderTarget) return this.targetStore(src).cached;
+    if (src instanceof CompressedTexture) return this.uploadCompressed(src);
+    if (src instanceof ExternalTexture) throw new Error("spryte: an ExternalTexture is drawn only after draw.lend gives it a texture");
     const w = "naturalWidth" in src ? src.naturalWidth : src.width;
     const h = "naturalHeight" in src ? src.naturalHeight : src.height;
     // An image still loading is 0×0: nothing to upload, and nothing to remember.
@@ -1563,8 +2050,10 @@ export class WebGL2Backend implements Backend {
     if (!tex) throw new Error("WebGL2: could not create texture");
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, !isStraight(src));
+    // Linear mode stores colour images as sRGB so sampling returns linear light; data images (asData) stay raw.
+    const format = this.linearOut && !isData(src) ? gl.SRGB8_ALPHA8 : gl.RGBA;
+    gl.texImage2D(gl.TEXTURE_2D, 0, format, gl.RGBA, gl.UNSIGNED_BYTE, src);
     this.wrap();
     if (this.mipmaps) {
       gl.generateMipmap(gl.TEXTURE_2D);
@@ -1576,10 +2065,51 @@ export class WebGL2Backend implements Backend {
     return cached;
   }
 
+  /** GL formats for each compression family this GPU decodes, probed once. */
+  private compressedGl(): Map<CompressedFormat, { unorm: number; srgb: number }> {
+    if (this.gpuFormats) return this.gpuFormats;
+    const gl = this.gl;
+    const m = new Map<CompressedFormat, { unorm: number; srgb: number }>();
+    if (gl.getExtension("EXT_texture_compression_bptc")) m.set("bc7", { unorm: 0x8e8c, srgb: 0x8e8d });
+    if (gl.getExtension("WEBGL_compressed_texture_etc")) m.set("etc2", { unorm: 0x9278, srgb: 0x9279 });
+    if (gl.getExtension("WEBGL_compressed_texture_astc")) m.set("astc4x4", { unorm: 0x93b0, srgb: 0x93d0 });
+    this.gpuFormats = m;
+    return m;
+  }
+
+  get compressedFormats(): ReadonlySet<CompressedFormat> {
+    return new Set(this.compressedGl().keys());
+  }
+
+  private uploadCompressed(src: CompressedTexture): CachedTexture {
+    const formats = this.compressedGl().get(src.format);
+    if (!formats) throw new Error(`spryte: this GPU can't decode ${src.format}; check draw.compressedFormats before loading it`);
+    if (import.meta.env?.DEV && !src.premultiplied && !isStraight(src))
+      console.warn(
+        "spryte: compressed texture wasn't premultiplied when encoded, so its edges blend too bright; encode with premultiplied alpha",
+      );
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    if (!tex) throw new Error("WebGL2: could not create texture");
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    const format = this.linearOut && !isData(src) ? formats.srgb : formats.unorm;
+    src.levels.forEach((level, i) => {
+      gl.compressedTexImage2D(gl.TEXTURE_2D, i, format, Math.max(1, src.width >> i), Math.max(1, src.height >> i), 0, level);
+    });
+    this.wrap();
+    // Smooth sampling uses the file's mip chain when it has one; spryte can't generate mips for compressed data.
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, src.levels.length - 1);
+    if (src.levels.length > 1) this.mipped.add(tex);
+    const cached = { tex, iw: 1 / src.width, ih: 1 / src.height, v0: 0 };
+    this.textures.set(src, cached);
+    return cached;
+  }
+
   /** Drop borrowed textures, so the next use asks the host again: it may have freed or replaced them since. */
   protected forgetBorrowed(): void {
-    for (const [src, cached] of this.textures) if (cached.borrowed) this.textures.delete(src);
-    if (this.last?.borrowed) {
+    for (const [src, cached] of this.textures) if (cached.borrowed && !cached.lent) this.textures.delete(src);
+    if (this.last?.borrowed && !this.last.lent) {
       this.lastSrc = null;
       this.last = undefined;
     }
@@ -1632,7 +2162,7 @@ function sampler(gl: WebGL2RenderingContext, min: number, mag = min): WebGLSampl
   return s;
 }
 
-function batchProgram(gl: WebGL2RenderingContext, program: WebGLProgram): BatchProgram {
+export function batchProgram(gl: WebGL2RenderingContext, program: WebGLProgram): BatchProgram {
   const at = (name: string) => gl.getUniformLocation(program, name);
   return {
     program,
@@ -1646,11 +2176,12 @@ function batchProgram(gl: WebGL2RenderingContext, program: WebGLProgram): BatchP
   };
 }
 
-function link(gl: WebGL2RenderingContext, vs: string, fs: string, label = "WebGL2"): WebGLProgram {
+export function link(gl: WebGL2RenderingContext, vs: string, fs: string, label = "WebGL2"): WebGLProgram {
+  const pre = prelude(linearContexts.has(gl));
   const compile = (type: number, source: string) => {
     const shader = gl.createShader(type);
     if (!shader) throw new Error("WebGL2: could not create shader");
-    gl.shaderSource(shader, source);
+    gl.shaderSource(shader, source.replace(/^(\s*#version[^\n]*\n)/, `$1${pre}`));
     gl.compileShader(shader);
     if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
       const log = gl.getShaderInfoLog(shader);

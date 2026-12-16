@@ -2,6 +2,7 @@
 
 import { canvasFilters } from "../src/canvas2d.js";
 import {
+  asData,
   BitmapFont,
   blur,
   brightness,
@@ -9,6 +10,8 @@ import {
   createRenderer,
   createSharedRenderer,
   type Draw,
+  depth,
+  ExternalTexture,
   type Filter,
   type Frame,
   filter,
@@ -16,11 +19,13 @@ import {
   grayscale,
   hueRotate,
   invert,
+  lines,
   mask,
   mesh,
   nineSlice,
   polygon,
   polyline,
+  type RendererOptions,
   ring,
   roundRect,
   Shader,
@@ -72,6 +77,14 @@ async function render(scene: (draw: Draw) => void, backend: "webgl2" | "2d" = "w
   // Release the GPU context now: Chrome caps live WebGL contexts, and past the cap it won't restore lost ones.
   if (raw.kind === "webgl2") raw.gl.getExtension("WEBGL_lose_context")?.loseContext();
   return out;
+}
+
+/** readPixels rows are bottom first: flip them to compare with `render`. */
+function flipRows(out: Uint8Array): Uint8Array {
+  const row = W * 4;
+  const flipped = new Uint8Array(out.length);
+  for (let y = 0; y < H; y++) flipped.set(out.subarray((H - 1 - y) * row, (H - y) * row), y * row);
+  return flipped;
 }
 
 function diff(a: Uint8Array, b: Uint8Array): number {
@@ -214,6 +227,74 @@ for (const backend of ["webgl2", "2d"] as const) {
       for (let i = 0; i < loop.length; i += 4) if (loop[i] !== 0x10 || loop[i + 1] !== 0x20) drawn++;
       results.push({
         name: `sprites(each) == sprite() loop: ${name} (${backend}, ${differing} px differ, tolerance ${tolerance})`,
+        differing: differing <= tolerance ? 0 : differing,
+        nonBackground: drawn,
+      });
+    }
+}
+
+// lines() must match a line() loop given the same values, under a transform and draw.alpha, keeping draw order.
+// WebGL2 turns each line into a quad in the shader in float32, line() in float64 on the CPU, so a few edge
+// pixels may flip, as for rotated sprites. Canvas 2D runs the line() loop itself and must be exact.
+{
+  const n = 24;
+  const segs = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    const a = i * 0.61;
+    segs.set(
+      [30 + Math.cos(a) * 4, 28 + Math.sin(a) * 4, 30 + Math.cos(a) * (12 + (i % 5) * 4), 28 + Math.sin(a) * (12 + (i % 5) * 4)],
+      i * 4,
+    );
+  }
+  segs.set([4, 4, 70, 4], 0); // horizontal hairline
+  segs.set([70, 4, 70, 50], 4); // vertical
+  segs.set([10, 50, 10, 50], 8); // zero length: draws nothing
+  const width = Float32Array.from({ length: n }, (_, i) => 0.5 + (i % 4) * 1.25);
+  const color = Uint32Array.from({ length: n }, (_, i) => [0xffffffff, 0xff8080ff, 0x80ff80c0, 0x8080ff80][i % 4] as number);
+  const hex = (c: number) => `#${c.toString(16).padStart(8, "0")}`;
+  const variants: [string, { width?: Float32Array; color?: Uint32Array }][] = [
+    ["shared width and colour", {}],
+    ["per-line width + colour", { width, color }],
+  ];
+  for (const backend of ["webgl2", "2d"] as const)
+    for (const [name, each] of variants) {
+      const scene = (bulk: boolean) => (draw: Draw) => {
+        draw.translate(4.5, 2);
+        draw.rotate(0.05);
+        draw.scale(1.1, 0.9);
+        draw.alpha = 0.8;
+        draw.rect(0, 0, 10, 10, "#fff");
+        if (bulk) lines(draw, segs, n, { width: 1.5, color: "#ffd", alpha: 0.9 }, each);
+        else {
+          // The colour lines() resolves: "#ffd" with alpha 0.9 × draw.alpha 0.8, times each line's per channel.
+          const shared = (0xffffdd00 | Math.round(255 * 0.9 * 0.8)) >>> 0;
+          const ch = (rgba: number, shift: number) => Math.round((((shared >>> shift) & 0xff) * ((rgba >>> shift) & 0xff)) / 255);
+          draw.alpha = 1;
+          for (let i = 0; i < n; i++) {
+            const s = i * 4;
+            const rgba = each.color ? (each.color[i] as number) : 0xffffffff;
+            const mixed = ((ch(rgba, 24) << 24) | (ch(rgba, 16) << 16) | (ch(rgba, 8) << 8) | ch(rgba, 0)) >>> 0;
+            draw.line(
+              segs[s] as number,
+              segs[s + 1] as number,
+              segs[s + 2] as number,
+              segs[s + 3] as number,
+              1.5 * (each.width ? (each.width[i] as number) : 1),
+              hex(mixed),
+            );
+          }
+          draw.alpha = 0.8;
+        }
+        draw.rect(60, 40, 10, 10, "#f0f"); // drawn after: order must hold
+      };
+      const loop = await render(scene(false), backend);
+      const bulk = await render(scene(true), backend);
+      const tolerance = backend === "webgl2" ? 12 : 0;
+      const differing = diff(loop, bulk);
+      let drawn = 0;
+      for (let i = 0; i < loop.length; i += 4) if (loop[i] !== 0x10 || loop[i + 1] !== 0x20) drawn++;
+      results.push({
+        name: `lines() == line() loop: ${name} (${backend}, ${differing} px differ, tolerance ${tolerance})`,
         differing: differing <= tolerance ? 0 : differing,
         nonBackground: drawn,
       });
@@ -511,6 +592,293 @@ vec4 effect(vec4 color, vec2 uv) {
     pixelAt(shapes, 20, 20).join() === "255,0,0,255" && pixelAt(shapes, 50, 20).join() === "255,0,0,255",
     `${pixelAt(shapes, 20, 20)} / ${pixelAt(shapes, 50, 20)}`,
   );
+
+  // each.user reaches user() per copy; anything drawn outside draw.sprites sees 0.
+  const userShader = `vec4 effect(vec4 color, vec2 uv) { return vec4(user() / 2.0, 0.0, 0.0, 1.0); }`;
+  const userFrame: Frame = { image: img, x: 0, y: 0, w: 8, h: 6 };
+  const userScene = await render(
+    (draw) => {
+      draw.withShader(draw.createShader(userShader), () => {
+        draw.sprites([userFrame], new Float32Array([10, 10, 0, 30, 10, 1, 50, 10, 2]), 3, { origin: [0, 0] }, { stride: 3, user: 2 });
+        draw.sprite(userFrame, 70, 10, { origin: [0, 0] });
+      });
+    },
+    "webgl2",
+    1,
+  );
+  const reds = [14, 34, 54, 74].map((x) => pixelAt(userScene, x, 13)[0] as number);
+  check(
+    "each.user gives user() per copy, and 0 outside draw.sprites",
+    reds[0] === 0 && Math.abs((reds[1] as number) - 128) <= 1 && reds[2] === 255 && reds[3] === 0,
+    reds.join(" / "),
+  );
+
+  // draw.sprite's user and user2 reach the shader per sprite in one batch, also as a quad under another transform.
+  let spriteUserCalls = 0;
+  const spriteUserScene = await render(
+    (draw) => {
+      draw.withShader(
+        draw.createShader(`vec4 effect(vec4 color, highp vec2 uv) { return vec4(user() / 2.0, user2() / 4.0, 0.0, 1.0); }`),
+        () => {
+          draw.sprite(userFrame, 10, 10, { origin: [0, 0], user: 1, user2: 4 });
+          draw.sprite(userFrame, 30, 10, { origin: [0, 0] });
+          draw.push();
+          draw.translate(0.25, 0);
+          draw.sprite(userFrame, 50, 10, { origin: [0, 0], user: 2, user2: 2, smooth: true });
+          draw.pop();
+          spriteUserCalls = draw.drawCalls;
+        },
+      );
+    },
+    "webgl2",
+    1,
+  );
+  const spriteRg = [14, 34, 54].map((x) => pixelAt(spriteUserScene, x, 13).slice(0, 2).join(","));
+  const nearRg = (s: string | undefined, r: number, g: number) => {
+    const [a, b] = (s ?? "").split(",").map(Number);
+    return Math.abs((a as number) - r) <= 1 && Math.abs((b as number) - g) <= 1;
+  };
+  check(
+    "draw.sprite user and user2 reach user() and user2() in one batch, 0 where unset",
+    nearRg(spriteRg[0], 128, 255) && nearRg(spriteRg[1], 0, 0) && nearRg(spriteRg[2], 255, 128) && spriteUserCalls === 1,
+    `${spriteRg.join(" / ")}, ${spriteUserCalls} draw call(s)`,
+  );
+
+  // each.user2 is a second per-copy float beside user, read as user2().
+  const user2Shader = `vec4 effect(vec4 color, vec2 uv) { return vec4(user() / 2.0, user2() / 4.0, 0.0, 1.0); }`;
+  const user2Scene = await render(
+    (draw) => {
+      draw.withShader(draw.createShader(user2Shader), () => {
+        draw.sprites(
+          [userFrame],
+          new Float32Array([10, 10, 0, 4, 30, 10, 2, 2, 50, 10, 1, 0]),
+          3,
+          { origin: [0, 0] },
+          { stride: 4, user: 2, user2: 3 },
+        );
+        draw.sprite(userFrame, 70, 10, { origin: [0, 0] });
+      });
+    },
+    "webgl2",
+    1,
+  );
+  const rg = [14, 34, 54, 74].map((x) => pixelAt(user2Scene, x, 13).slice(0, 2).join(","));
+  const near = (s: string | undefined, r: number, g: number) => {
+    const [a, b] = (s ?? "").split(",").map(Number);
+    return Math.abs((a as number) - r) <= 1 && Math.abs((b as number) - g) <= 1;
+  };
+  check(
+    "each.user2 gives user2() per copy beside user(), and 0 outside draw.sprites",
+    near(rg[0], 0, 255) && near(rg[1], 255, 128) && near(rg[2], 128, 0) && near(rg[3], 0, 0),
+    rg.join(" / "),
+  );
+
+  // Shader.set with arrays and textures (since 0.13).
+  const solid = (...colors: string[]) => {
+    // One column per colour, 1 px tall.
+    const c = document.createElement("canvas");
+    c.width = colors.length;
+    c.height = 1;
+    const g = c.getContext("2d") as CanvasRenderingContext2D;
+    colors.forEach((col, i) => {
+      g.fillStyle = col;
+      g.fillRect(i, 0, 1, 1);
+    });
+    return c;
+  };
+  const rgb = (px: Uint8Array, x: number, y: number) => pixelAt(px, x, y).slice(0, 3).join();
+
+  // A vec4 array, indexed across a rect; a float[4] set from 4 numbers (an array, not a vec4); a short array.
+  const arrays = await render(
+    (draw) => {
+      const pool = draw.createShader(`uniform vec4 pool[3];
+vec4 effect(vec4 color, vec2 uv) { return pool[int(min(frameUv().x * 3.0, 2.0))]; }`);
+      pool.set("pool", new Float32Array([1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1]));
+      draw.withShader(pool, () => draw.rect(0, 0, 60, 20, "#fff"));
+      const weights = draw.createShader(`uniform float w[4]; vec4 effect(vec4 color, vec2 uv) { return vec4(w[3], w[0], 0.0, 1.0); }`);
+      weights.set("w", [0, 0, 0, 1]);
+      draw.withShader(weights, () => draw.rect(0, 30, 20, 20, "#fff"));
+      const short = draw.createShader(`uniform vec4 two[2]; vec4 effect(vec4 color, vec2 uv) { return two[0] + two[1]; }`);
+      // Only two[0] is set; two[1] keeps its initial zeros.
+      short.set("two", new Float32Array([0, 0, 1, 1]));
+      draw.withShader(short, () => draw.rect(30, 30, 20, 20, "#fff"));
+      // One element by name, as before 0.13: two[1] adds red.
+      short.set("two[1]", [1, 0, 0, 0]);
+      draw.withShader(short, () => draw.rect(60, 30, 20, 20, "#fff"));
+    },
+    "webgl2",
+    1,
+  );
+  check(
+    "Shader.set takes a vec4 array, a float array from 4 numbers, a short array and one element by name",
+    rgb(arrays, 10, 10) === "255,0,0" &&
+      rgb(arrays, 30, 10) === "0,255,0" &&
+      rgb(arrays, 50, 10) === "0,0,255" &&
+      rgb(arrays, 10, 40) === "255,0,0" &&
+      rgb(arrays, 40, 40) === "0,0,255" &&
+      rgb(arrays, 70, 40) === "255,0,255",
+    [rgb(arrays, 10, 10), rgb(arrays, 30, 10), rgb(arrays, 50, 10), rgb(arrays, 10, 40), rgb(arrays, 40, 40), rgb(arrays, 70, 40)].join(
+      " / ",
+    ),
+  );
+
+  let lengthError = "";
+  await render(
+    (draw) => {
+      const s = draw.createShader(`uniform vec4 pool[3]; vec4 effect(vec4 color, vec2 uv) { return pool[1]; }`);
+      s.set("pool", new Float32Array(10));
+      // Checked when the shader is first used.
+      try {
+        draw.withShader(s, () => draw.rect(0, 0, 10, 10, "#fff"));
+      } catch (e) {
+        lengthError = String(e);
+      }
+    },
+    "webgl2",
+    1,
+  );
+  check(
+    "Shader.set throws on an array length that doesn't fit, naming the uniform",
+    /uniform `pool` is vec4\[3\]/.test(lengthError),
+    lengthError,
+  );
+
+  // A sampler2D, read with frameUv(); it stays bound across flushes and while 8 other images fill the sprite units.
+  const tex = solid("#f00", "#00f");
+  const magenta = solid("#f0f");
+  const others = Array.from({ length: 8 }, () => art());
+  const textured = await render(
+    (draw) => {
+      const s = draw.createShader(`uniform sampler2D tex; vec4 effect(vec4 color, vec2 uv) { return texture(tex, frameUv()); }`);
+      s.set("tex", tex);
+      draw.withShader(s, () => {
+        draw.rect(0, 0, 40, 20, "#fff");
+        // Shapes end the custom batch: the next rect is a new flush.
+        roundRect(draw, 100, 100, 4, 4, 1, "#fff");
+        draw.rect(0, 30, 40, 20, "#fff");
+      });
+      const m = draw.createShader(
+        `uniform sampler2D m; vec4 effect(vec4 color, vec2 uv) { return texture(m, vec2(0.5)) + source(uv) * 0.0; }`,
+      );
+      m.set("m", magenta);
+      draw.withShader(m, () => {
+        for (const [i, o] of others.entries()) draw.sprite(o, 60 + i * 10, 10, { origin: [0, 0] });
+      });
+    },
+    "webgl2",
+    1,
+  );
+  const magentas = others.map((_, i) => rgb(textured, 63 + i * 10, 12));
+  check(
+    "Shader.set takes a texture, kept bound across flushes and apart from the 8 sprite units",
+    rgb(textured, 5, 10) === "255,0,0" &&
+      rgb(textured, 35, 10) === "0,0,255" &&
+      rgb(textured, 5, 40) === "255,0,0" &&
+      rgb(textured, 35, 40) === "0,0,255" &&
+      magentas.every((p) => p === "255,0,255"),
+    [rgb(textured, 5, 10), rgb(textured, 35, 10), rgb(textured, 5, 40), rgb(textured, 35, 40), ...magentas].join(" / "),
+  );
+
+  // asData(img, { premultiply: false }) keeps colour where alpha is below 255; a plain upload multiplies it by alpha.
+  const halfRed = document.createElement("canvas");
+  halfRed.width = halfRed.height = 1;
+  const halfCtx = halfRed.getContext("2d") as CanvasRenderingContext2D;
+  halfCtx.putImageData(new ImageData(new Uint8ClampedArray([200, 0, 0, 128]), 1, 1), 0, 0);
+  const png = halfRed.toDataURL("image/png");
+  const loadPng = async () => {
+    const el = new Image();
+    el.src = png;
+    await el.decode();
+    return el;
+  };
+  const straightImg = asData(await loadPng(), { premultiply: false });
+  const premultipliedImg = await loadPng();
+  const readRed = await render(
+    (draw) => {
+      const read = draw.createShader(
+        "uniform sampler2D t; vec4 effect(vec4 color, highp vec2 uv) { return vec4(texture(t, vec2(0.5)).ra, 0.0, 1.0); }",
+      );
+      draw.withShader(read, () => {
+        read.set("t", straightImg);
+        draw.rect(0, 0, 10, 10, "#fff");
+        read.set("t", premultipliedImg);
+        draw.rect(20, 0, 10, 10, "#fff");
+      });
+    },
+    "webgl2",
+    1,
+  );
+  const [straightRed, straightAlpha] = pixelAt(readRed, 5, 5);
+  const [premultipliedRed] = pixelAt(readRed, 25, 5);
+  check(
+    "asData(img, { premultiply: false }) uploads straight alpha, a plain image premultiplied",
+    Math.abs((straightRed as number) - 200) <= 2 &&
+      Math.abs((straightAlpha as number) - 128) <= 1 &&
+      Math.abs((premultipliedRed as number) - 100) <= 2,
+    `straight ${straightRed},a ${straightAlpha} / premultiplied ${premultipliedRed}`,
+  );
+
+  // A render target as a texture: its uv.y runs bottom to top. The per-copy program (draw.sprites) gets it too.
+  const fromTarget = await render(
+    (draw) => {
+      const t = draw.createTarget(10, 10);
+      draw.into(t, () => {
+        draw.rect(0, 0, 10, 5, "#f00");
+        draw.rect(0, 5, 10, 5, "#00f");
+      });
+      const s = draw.createShader(`uniform sampler2D t; vec4 effect(vec4 color, vec2 uv) { return texture(t, frameUv()); }`);
+      s.set("t", t);
+      draw.withShader(s, () => {
+        draw.rect(0, 0, 20, 20, "#fff");
+        draw.sprites([{ image: img, x: 0, y: 0, w: 8, h: 6 }], new Float32Array([40, 0, 60, 0]), 2, {
+          origin: [0, 0],
+          scaleX: 3,
+          scaleY: 3,
+        });
+      });
+    },
+    "webgl2",
+    1,
+  );
+  check(
+    "Shader.set takes a render target (uv.y from its bottom row), in rects and draw.sprites copies",
+    rgb(fromTarget, 10, 2) === "0,0,255" &&
+      rgb(fromTarget, 10, 17) === "255,0,0" &&
+      rgb(fromTarget, 50, 2) === "0,0,255" &&
+      rgb(fromTarget, 70, 15) === "255,0,0",
+    [rgb(fromTarget, 10, 2), rgb(fromTarget, 10, 17), rgb(fromTarget, 50, 2), rgb(fromTarget, 70, 15)].join(" / "),
+  );
+
+  // Uniforms the compiler removed: arrays and textures on them do nothing.
+  let unusedError = "";
+  const unused = await render(
+    (draw) => {
+      const s = draw.createShader(`uniform vec4 gone[4]; uniform sampler2D alsoGone;
+vec4 effect(vec4 color, vec2 uv) { return vec4(0.0, 1.0, 0.0, 1.0); }`);
+      s.set("gone", new Float32Array(7)).set("alsoGone", tex).set("neverDeclared", [1, 2, 3]);
+      try {
+        draw.withShader(s, () => draw.rect(0, 0, 20, 20, "#fff"));
+      } catch (e) {
+        unusedError = String(e);
+      }
+    },
+    "webgl2",
+    1,
+  );
+  check(
+    "Shader.set on uniforms the compiler removed does nothing",
+    unusedError === "" && rgb(unused, 10, 10) === "0,255,0",
+    `${JSON.stringify(unusedError)} / ${rgb(unused, 10, 10)}`,
+  );
+
+  // Canvas 2D: a shader with arrays and textures still draws without the effect.
+  const plain2d = await render((draw) => draw.sprite(img, 10, 10), "2d");
+  const shaded2d = await render((draw) => {
+    const s = draw.createShader(`uniform vec4 pool[2]; uniform sampler2D tex; vec4 effect(vec4 color, vec2 uv) { return pool[0]; }`);
+    s.set("pool", new Float32Array(3)).set("tex", tex);
+    draw.withShader(s, () => draw.sprite(img, 10, 10));
+  }, "2d");
+  record("Canvas 2D draws a shader with arrays and textures without the effect", plain2d, shaded2d);
 }
 
 // ---- Adversarial QA (expected to FAIL on the current source) ----
@@ -1435,6 +1803,511 @@ function hostCanvas(): WebGL2RenderingContext {
     };
     record(`replay twice == direct twice (${backend})`, await render(twice(false), backend), await render(twice(true), backend));
   }
+}
+
+// A target refilled with into() every frame and drawn every frame: the previous frame's draw left the target's
+// texture on a texture unit, and drawing into it while bound is a feedback loop that WebGL rejects (#118).
+{
+  type Target = ReturnType<Draw["createTarget"]>;
+  const pos1 = new Float32Array([30, 15]);
+  const fillRect = (draw: Draw) => draw.rect(0, 0, 16, 16, "#cffb2d");
+  const fillPolygon = (draw: Draw) => polygon(draw, [0, 0, 16, 0, 16, 16, 0, 16], "#cffb2d");
+  // The image first puts the target on unit 1, which a batch of one texture doesn't rebind.
+  const afterImage = (draw: Draw, t: Target) => {
+    draw.sprite(img, 4, 4);
+    draw.sprite(t, 30, 15, { origin: [0, 0] });
+  };
+  const alone = (draw: Draw) => draw.rect(30, 15, 16, 16, "#cffb2d");
+  const withImage = (draw: Draw) => {
+    draw.sprite(img, 4, 4);
+    alone(draw);
+  };
+  for (const [how, fill, show, direct] of [
+    ["sprite after an image, refilled by a rect", fillRect, afterImage, withImage],
+    ["sprite after an image, refilled by a polygon", fillPolygon, afterImage, withImage],
+    ["sprite, refilled by a polygon", fillPolygon, (draw: Draw, t: Target) => draw.sprite(t, 30, 15, { origin: [0, 0] }), alone],
+    ["sprites, refilled by a polygon", fillPolygon, (draw: Draw, t: Target) => draw.sprites(t, pos1, 1, { origin: [0, 0] }), alone],
+  ] as const) {
+    const frames = async (n: number): Promise<{ pixels: Uint8Array; error: number }> => {
+      const canvas = document.createElement("canvas");
+      canvas.width = W;
+      canvas.height = H;
+      const draw = createRenderer(canvas, { backend: "webgl2", smooth: false });
+      await draw.ready;
+      draw.resize(W, H);
+      const t = draw.createTarget(16, 16);
+      const raw = draw.raw;
+      if (raw.kind !== "webgl2") throw new Error("expected webgl2");
+      let error = 0;
+      for (let i = 0; i < n; i++) {
+        draw.begin("#102030", W / 2, H / 2, 2);
+        draw.into(t, () => fill(draw));
+        show(draw, t);
+        draw.end();
+        error ||= raw.gl.getError();
+      }
+      const pixels = new Uint8Array(W * H * 4);
+      raw.gl.readPixels(0, 0, W, H, raw.gl.RGBA, raw.gl.UNSIGNED_BYTE, pixels);
+      draw.dispose();
+      raw.gl.getExtension("WEBGL_lose_context")?.loseContext();
+      return { pixels, error };
+    };
+    const thrice = await frames(3);
+    const expected = await render(direct);
+    check(`into(t) every frame, drawing t with ${how}: no GL error`, thrice.error === 0, `0x${thrice.error.toString(16)}`);
+    record(`into(t) every frame, drawing t with ${how} == drawn directly`, flipRows(thrice.pixels), expected);
+  }
+}
+
+// The same loop under blendSpace "linear": each frame is drawn into a framebuffer whose texture end() samples to
+// present it. A frame of shapes only (no batch unit rebound) drew into it while it was still bound.
+{
+  const canvas = document.createElement("canvas");
+  canvas.width = W;
+  canvas.height = H;
+  const draw = createRenderer(canvas, { backend: "webgl2", smooth: false, blendSpace: "linear" });
+  await draw.ready;
+  draw.resize(W, H);
+  const raw = draw.raw;
+  let error = 0;
+  const pixel = new Uint8Array(4);
+  if (raw.kind === "webgl2") {
+    for (let i = 0; i < 3; i++) {
+      draw.begin("#102030", W / 2, H / 2, 2);
+      polygon(draw, [0, 0, 16, 0, 16, 16, 0, 16], "#cffb2d");
+      draw.end();
+      error ||= raw.gl.getError();
+    }
+    // Inside the polygon: 8, 8 in the view is 16, 16 on the canvas, read from the bottom row up.
+    raw.gl.readPixels(16, H - 17, 1, 1, raw.gl.RGBA, raw.gl.UNSIGNED_BYTE, pixel);
+  }
+  draw.dispose();
+  if (raw.kind === "webgl2") raw.gl.getExtension("WEBGL_lose_context")?.loseContext();
+  check("frames of shapes only under blendSpace linear: no GL error", error === 0, `0x${error.toString(16)}`);
+  check("frames of shapes only under blendSpace linear: the shape is drawn", pixel[1] > 240, `${pixel.join(",")}`);
+}
+
+// Each batch uploads into fresh storage: cutting a frame into many more batches, over several frames and past a
+// full batch of 16,384, draws the same pixels.
+{
+  const frames = async (extraBreaks: boolean): Promise<Uint8Array> => {
+    const canvas = document.createElement("canvas");
+    canvas.width = W;
+    canvas.height = H;
+    const draw = createRenderer(canvas, { backend: "webgl2", smooth: false });
+    await draw.ready;
+    draw.resize(W, H);
+    const out = new Uint8Array(W * H * 4);
+    for (let f = 0; f < 3; f++) {
+      draw.begin("#102030", W / 2, H / 2, 2);
+      const n = f === 1 ? 40_000 : 3_000;
+      const group = (from: number) => {
+        for (let i = from; i < Math.min(n, from + 25); i++) {
+          if (i % 50 === 0) draw.blend(i % 100 === 0 ? "add" : "normal");
+          draw.sprite(img, (i * 7.3 + f * 3) % 80, (i * 3.1) % 60, { alpha: 0.5, tint: i % 3 ? "#fff" : "#f80" });
+        }
+      };
+      // A clip of the whole view changes no pixel, but setting and clearing it ends the batch.
+      for (let i = 0; i < n; i += 25) {
+        if (extraBreaks) draw.clip(0, 0, W / 2, H / 2, () => group(i));
+        else group(i);
+      }
+      draw.blend("normal");
+      draw.end();
+    }
+    const raw = draw.raw;
+    if (raw.kind === "webgl2") raw.gl.readPixels(0, 0, W, H, raw.gl.RGBA, raw.gl.UNSIGNED_BYTE, out);
+    draw.dispose();
+    if (raw.kind === "webgl2") raw.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return flipRows(out);
+  };
+  record("a frame cut into 1,600 more batches draws the same, over three frames (webgl2)", await frames(false), await frames(true));
+}
+
+// depth() (ADR 0020): scenes drawn out of order against the depth buffer match the same scenes in painter's order.
+{
+  /** A scene on a fresh canvas with these renderer options, read back top-down. */
+  const renderWith = async (opts: RendererOptions, scene: (draw: Draw) => void): Promise<Uint8Array> => {
+    const canvas = document.createElement("canvas");
+    canvas.width = W;
+    canvas.height = H;
+    const draw = createRenderer(canvas, { backend: "webgl2", smooth: false, ...opts });
+    await draw.ready;
+    draw.resize(W, H);
+    draw.begin("#102030", W / 2, H / 2, 2);
+    scene(draw);
+    draw.end();
+    const raw = draw.raw;
+    const out = new Uint8Array(W * H * 4);
+    if (raw.kind === "webgl2") raw.gl.readPixels(0, 0, W, H, raw.gl.RGBA, raw.gl.UNSIGNED_BYTE, out);
+    draw.dispose();
+    if (raw.kind === "webgl2") raw.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return flipRows(out);
+  };
+  const at = (px: Uint8Array, x: number, y: number) => Array.from(px.subarray((y * W + x) * 4, (y * W + x) * 4 + 4));
+  // A plus sign: opaque arms, fully transparent corners, so cutout and blending agree pixel for pixel.
+  const plus = document.createElement("canvas");
+  plus.width = 10;
+  plus.height = 10;
+  const g = plus.getContext("2d") as CanvasRenderingContext2D;
+  g.fillStyle = "#fff";
+  g.fillRect(3, 0, 4, 10);
+  g.fillRect(0, 3, 10, 4);
+  // A solid square for opaque mode.
+  const square = document.createElement("canvas");
+  square.width = 8;
+  square.height = 8;
+  const sg = square.getContext("2d") as CanvasRenderingContext2D;
+  sg.fillStyle = "#fff";
+  sg.fillRect(0, 0, 8, 8);
+  const range = { range: [0, 10] as const };
+
+  // Cutout drawn nearest first, then a blended pane behind a box.
+  const painter = await renderWith({}, (d) => {
+    d.sprite(plus, 20, 20, { tint: "#e23" }); // far
+    d.sprite(plus, 24, 24, { tint: "#cffb2d" }); // near
+    d.sprite(plus, 40, 22, { tint: "#38f", alpha: 0.5 }); // glass, behind the box below
+    d.sprite(plus, 44, 24, { tint: "#fc0" }); // box
+    d.rect(0, 0, 80, 8, "#ffffff80"); // after depth: blends as usual
+  });
+  const cutFirst = await renderWith({ depth: true }, (d) => {
+    depth(d, "cutout", range, () => {
+      d.sprite(plus, 24, 24, { tint: "#cffb2d", depth: 2 });
+      d.sprite(plus, 44, 24, { tint: "#fc0", depth: 2 });
+      d.sprite(plus, 20, 20, { tint: "#e23", depth: 1 });
+    });
+    depth(d, "blend", range, () => d.sprite(plus, 40, 22, { tint: "#38f", alpha: 0.5, depth: 1 }));
+    d.rect(0, 0, 80, 8, "#ffffff80");
+  });
+  record("depth(): cutout nearest first and a blended pane behind == painter's order (webgl2)", painter, cutFirst);
+
+  // Opaque mode, nearest first, and equal depths keep call order.
+  const solid = (d: Draw, near: boolean) => {
+    if (near) {
+      d.sprite(square, 30, 30, { tint: "#38f", depth: 3 });
+      d.sprite(square, 26, 26, { tint: "#e23", depth: 1 });
+      d.sprite(square, 50, 30, { tint: "#fc0", depth: 2 });
+      d.sprite(square, 54, 33, { tint: "#cffb2d", depth: 2 });
+    } else {
+      d.sprite(square, 26, 26, { tint: "#e23" });
+      d.sprite(square, 30, 30, { tint: "#38f" });
+      d.sprite(square, 50, 30, { tint: "#fc0" });
+      d.sprite(square, 54, 33, { tint: "#cffb2d" });
+    }
+  };
+  record(
+    "depth(): opaque nearest first, ties in call order == painter's order (webgl2)",
+    await renderWith({}, (d) => solid(d, false)),
+    await renderWith({ depth: true }, (d) => depth(d, "opaque", range, () => solid(d, true))),
+  );
+
+  // Cutout keeps pixels at half alpha and up at full alpha, and drops the rest.
+  record(
+    "depth(): cutout draws alpha 0.75 at full alpha and drops alpha 0.4 (webgl2)",
+    await renderWith({}, (d) => d.sprite(plus, 30, 30, { tint: "#e23" })),
+    await renderWith({ depth: true }, (d) =>
+      depth(d, "cutout", range, () => {
+        d.sprite(plus, 30, 30, { tint: "#e23", alpha: 0.75 });
+        d.sprite(plus, 50, 30, { tint: "#38f", alpha: 0.4 });
+      }),
+    ),
+  );
+
+  // Rects and text without a depth sit at the block's `at`.
+  record(
+    "depth(): a rect at the block's at hides a sprite drawn later behind it (webgl2)",
+    await renderWith({}, (d) => {
+      d.sprite(square, 40, 30, { tint: "#38f" });
+      d.rect(30, 26, 20, 8, "#e23");
+    }),
+    await renderWith({ depth: true }, (d) =>
+      depth(d, "opaque", { range: [0, 10], at: 5 }, () => {
+        d.rect(30, 26, 20, 8, "#e23");
+        d.sprite(square, 40, 30, { tint: "#38f", depth: 2 });
+      }),
+    ),
+  );
+
+  // draw.sprites: per-copy depths, and options.depth for every copy.
+  const xy = new Float32Array([20, 20, 24, 24, 28, 28]);
+  record(
+    "depth(): draw.sprites with each.depth nearest first == painter's order (webgl2)",
+    await renderWith({}, (d) => {
+      d.sprites(square, new Float32Array([20, 20]), 1, { tint: "#fc0" });
+      d.sprites(square, new Float32Array([24, 24]), 1, { tint: "#e23" });
+      d.sprites(square, new Float32Array([28, 28]), 1, { tint: "#38f" });
+      d.sprite(square, 50, 30, { tint: "#38f" });
+      d.sprites(square, new Float32Array([54, 33]), 1, { tint: "#cffb2d" });
+    }),
+    await renderWith({ depth: true }, (d) =>
+      depth(d, "opaque", range, () => {
+        d.sprites(square, xy, 3, { tint: "#fc0" }, { depth: new Float32Array([1, 2, 3]) });
+        d.sprites(square, new Float32Array(xy.subarray(2, 4)), 1, { tint: "#e23", depth: 2 });
+        d.sprites(square, new Float32Array(xy.subarray(4, 6)), 1, { tint: "#38f", depth: 3 });
+        d.sprites(square, new Float32Array([54, 33]), 1, { tint: "#cffb2d", depth: 6 });
+        d.sprite(square, 50, 30, { tint: "#38f", depth: 4 });
+      }),
+    ),
+  );
+
+  // A recorded layer keeps its depths.
+  record(
+    "depth(): a replayed layer keeps its recorded depths (webgl2)",
+    await renderWith({}, (d) => {
+      d.sprite(square, 26, 26, { tint: "#e23" });
+      d.sprite(square, 30, 30, { tint: "#38f" });
+      d.sprite(square, 34, 34, { tint: "#fc0" });
+    }),
+    await renderWith({ depth: true }, (d) => {
+      const layer = d.record((r) => {
+        r.sprite(square, 30, 30, { tint: "#38f", depth: 2, origin: [0.5, 0.5] });
+        r.sprite(square, 26, 26, { tint: "#e23", depth: 1, origin: [0.5, 0.5] });
+      });
+      depth(d, "opaque", range, () => {
+        d.sprite(square, 34, 34, { tint: "#fc0", depth: 3 });
+        d.replay(layer);
+      });
+      layer.dispose();
+    }),
+  );
+
+  // Per-pixel depth from a custom shader's depth(): the bar's left half in front of a square, its right half behind.
+  const split = new Shader(`vec4 effect(vec4 color, highp vec2 uv) { return source(uv) * color; }
+highp float depth(highp float d, highp vec2 uv) { return d + (frameUv().x < 0.5 ? 1.0 : -1.0); }`);
+  const px = await renderWith({ depth: true }, (d) => {
+    depth(d, "opaque", range, () => {
+      d.withShader(split, () => d.sprite(plus, 40, 30, { tint: "#e23", scaleX: 4, scaleY: 0.6, depth: 5 }));
+      d.sprite(plus, 40, 30, { tint: "#38f", scaleX: 2.4, scaleY: 0.6, depth: 5 });
+    });
+  });
+  // At scale 2 the bar spans canvas x 40..120 and the square 56..104, both around canvas y 60.
+  const left = at(px, 62, 60);
+  const right = at(px, 98, 60);
+  check(
+    "depth(): a shader's depth() puts the bar's left half in front (red) and its right half behind (blue)",
+    (left[0] as number) > 200 && (left[2] as number) < 80 && (right[2] as number) > 200 && (right[0] as number) < 120,
+    `${left} / ${right}`,
+  );
+
+  // Depth inside a render target made with { depth: "buffer" }, drawn twice so the second pass starts cleared.
+  const inTarget = (withDepth: boolean) => (d: Draw) => {
+    const t = d.createTarget(80, 60, withDepth ? { depth: "buffer", depthBits: 16 } : {});
+    for (let pass = 0; pass < 2; pass++)
+      d.into(t, () => {
+        if (withDepth)
+          depth(d, "opaque", range, () => {
+            d.sprite(square, 34, 34, { tint: "#fc0", depth: 3 });
+            d.sprite(square, 30, 30, { tint: "#38f", depth: 2 });
+            d.sprite(square, 26, 26, { tint: "#e23", depth: 1 });
+          });
+        else {
+          d.sprite(square, 26, 26, { tint: "#e23" });
+          d.sprite(square, 30, 30, { tint: "#38f" });
+          d.sprite(square, 34, 34, { tint: "#fc0" });
+        }
+      });
+    d.sprite(t, 40, 30);
+    d.disposeTarget(t);
+  };
+  record(
+    "depth(): inside a target with a 16-bit depth buffer == painter's order (webgl2)",
+    await renderWith({}, inTarget(false)),
+    await renderWith({ depth: true }, inTarget(true)),
+  );
+
+  // Linear blending: the sRGB framebuffer gets the depth buffer.
+  record(
+    "depth(): under blendSpace linear == painter's order (webgl2)",
+    await renderWith({ blendSpace: "linear" }, (d) => solid(d, false)),
+    await renderWith({ blendSpace: "linear", depth: true }, (d) => depth(d, "opaque", range, () => solid(d, true))),
+  );
+
+  // mask() inside a block: what it wraps draws in call order, then composites at `at`, behind a nearer sprite.
+  record(
+    "depth(): a mask inside a block composites at the block's at (webgl2)",
+    await renderWith({}, (d) => {
+      mask(
+        d,
+        () => d.rect(20, 20, 40, 30, "#fff"),
+        () => {
+          d.sprite(square, 30, 30, { tint: "#e23" });
+          d.sprite(square, 34, 32, { tint: "#fc0" });
+        },
+      );
+      d.sprite(square, 40, 34, { tint: "#38f" });
+    }),
+    await renderWith({ depth: true }, (d) =>
+      depth(d, "cutout", { range: [0, 10], at: 1 }, () => {
+        d.sprite(square, 40, 34, { tint: "#38f", depth: 5 });
+        mask(
+          d,
+          () => d.rect(20, 20, 40, 30, "#fff"),
+          () => {
+            d.sprite(square, 30, 30, { tint: "#e23" });
+            d.sprite(square, 34, 32, { tint: "#fc0" });
+          },
+        );
+      }),
+    ),
+  );
+
+  // Canvas 2D: the block runs in call order.
+  record(
+    "depth(): on Canvas 2D a block draws in call order (2d)",
+    await render((d) => solid(d, true), "2d"),
+    await render((d) => depth(d, "opaque", range, () => solid(d, true)), "2d"),
+  );
+
+  // Refusals: no depth buffer, shared mode, inside mask(), a range the wrong way round.
+  const throws = (fn: () => void) => {
+    try {
+      fn();
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  {
+    const c = document.createElement("canvas");
+    const d = createRenderer(c, { backend: "webgl2" });
+    d.begin("#000", 10, 10, 1);
+    const noBuffer = throws(() => depth(d, "opaque", range, () => {}));
+    const insideMask = throws(() =>
+      mask(
+        d,
+        () => d.rect(0, 0, 5, 5, "#fff"),
+        () => depth(d, "opaque", range, () => {}),
+      ),
+    );
+    d.end();
+    const raw = d.raw;
+    d.dispose();
+    if (raw.kind === "webgl2") raw.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    const c2 = document.createElement("canvas");
+    const d2 = createRenderer(c2, { backend: "webgl2", depth: true });
+    d2.begin("#000", 10, 10, 1);
+    const backwards = throws(() => depth(d2, "opaque", { range: [5, 1] }, () => {}));
+    // The renderer still draws after a refusal.
+    depth(d2, "opaque", range, () => d2.rect(0, 0, 10, 10, "#fff"));
+    d2.end();
+    const raw2 = d2.raw;
+    d2.dispose();
+    if (raw2.kind === "webgl2") raw2.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    const gl = hostCanvas();
+    const shared = createSharedRenderer(gl, { smooth: false });
+    shared.draw.begin(null, W, H, 1);
+    const inShared = throws(() => depth(shared.draw, "opaque", range, () => {}));
+    shared.draw.end();
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    check(
+      "depth() throws without a depth buffer, inside mask(), with a backwards range and in shared mode",
+      noBuffer && insideMask && backwards && inShared,
+      `${noBuffer} ${insideMask} ${backwards} ${inShared}`,
+    );
+  }
+
+  const bits = (opts: RendererOptions) => {
+    const c = document.createElement("canvas");
+    const d = createRenderer(c, { backend: "webgl2", ...opts });
+    const raw = d.raw;
+    const n = raw.kind === "webgl2" ? (raw.gl.getParameter(raw.gl.DEPTH_BITS) as number) : -1;
+    d.dispose();
+    if (raw.kind === "webgl2") raw.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return n;
+  };
+  const none = bits({});
+  const some = bits({ depth: true });
+  const linear = bits({ depth: true, blendSpace: "linear" });
+  check(
+    "the canvas has a depth buffer only with depth: true, and under linear blending its framebuffer has it instead",
+    none === 0 && some >= 16 && linear === 0,
+    `${none} / ${some} / ${linear} bits`,
+  );
+}
+
+// draw.external: raw GL between two sprites lands in draw order, and spryte draws on afterwards. Then a texture
+// rendered by raw GL into a framebuffer, lent with flipY, draws the right way up.
+{
+  const canvas = document.createElement("canvas");
+  canvas.width = W;
+  canvas.height = H;
+  const draw = createRenderer(canvas, { backend: "webgl2", smooth: false });
+  await draw.ready;
+  draw.resize(W, H);
+  const raw = draw.raw;
+  const px = new Uint8Array(W * H * 4);
+  let error = 0;
+  if (raw.kind === "webgl2") {
+    const gl = raw.gl;
+    const shader = (type: number, src: string) => {
+      const s = gl.createShader(type) as WebGLShader;
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      return s;
+    };
+    const program = gl.createProgram() as WebGLProgram;
+    gl.attachShader(program, shader(gl.VERTEX_SHADER, "#version 300 es\nin vec2 p; void main() { gl_Position = vec4(p, 0, 1); }"));
+    gl.attachShader(
+      program,
+      shader(gl.FRAGMENT_SHADER, "#version 300 es\nprecision mediump float; uniform vec4 c; out vec4 o; void main() { o = c; }"),
+    );
+    gl.linkProgram(program);
+    const buffer = gl.createBuffer();
+    const vao = gl.createVertexArray();
+    // Fill clip-space rectangle x0..x1, y0..y1 with colour c, on whatever is bound.
+    const fill = (x0: number, y0: number, x1: number, y1: number, c: number[]) => {
+      gl.useProgram(program);
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([x0, y0, x1, y0, x0, y1, x1, y1]), gl.STREAM_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.disable(gl.BLEND);
+      gl.uniform4fv(gl.getUniformLocation(program, "c"), c);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    };
+    gl.bindAttribLocation(program, 0, "p");
+    gl.linkProgram(program);
+    // A 4 x 4 texture whose top half (as rendered, y up) is red and bottom half blue.
+    const tex = gl.createTexture() as WebGLTexture;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 4, 4);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    const fbo = gl.createFramebuffer();
+    const view = new ExternalTexture();
+    draw.begin("#000", W, H, 1);
+    draw.rect(0, 0, 20, 20, "#00ff00");
+    draw.external((r) => {
+      if (r.kind !== "webgl2") return;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      gl.viewport(0, 0, 4, 4);
+      fill(-1, 0, 1, 1, [1, 0, 0, 1]);
+      fill(-1, -1, 1, 0, [0, 0, 1, 1]);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, W, H);
+      // Over the right half of the green square and past it: x 10..30 of 160, y 0..20 of 120 from the top.
+      fill(10 / 80 - 1, 1 - 20 / 60, 30 / 80 - 1, 1, [1, 1, 1, 1]);
+    });
+    draw.rect(25, 0, 20, 20, "#ff00ff");
+    draw.lend(view, tex, 4, 4, { flipY: true });
+    draw.sprite(view, 60, 0, { origin: [0, 0], scaleX: 5, scaleY: 5 });
+    draw.end();
+    error = gl.getError();
+    gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  }
+  draw.dispose();
+  if (raw.kind === "webgl2") raw.gl.getExtension("WEBGL_lose_context")?.loseContext();
+  // readPixels rows run bottom up.
+  const at = (x: number, y: number) => Array.from(px.subarray(((H - 1 - y) * W + x) * 4, ((H - 1 - y) * W + x) * 4 + 3)).join(",");
+  const got = [at(5, 10), at(15, 10), at(27, 10), at(35, 10), at(70, 2), at(70, 17)];
+  const want = ["0,255,0", "255,255,255", "255,0,255", "255,0,255", "255,0,0", "0,0,255"];
+  check(
+    "draw.external draws in order between sprites, and a lent flipY texture is upright",
+    error === 0 && got.join(" ") === want.join(" "),
+    got.join(" "),
+  );
 }
 
 (window as unknown as { __checks: unknown }).__checks = results;

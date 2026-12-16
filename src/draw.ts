@@ -1,10 +1,21 @@
-import type { Backend, BlendMode, ClipRect, Matrix, RawContext, TextureSource } from "./backend.js";
+import {
+  type Backend,
+  type BlendMode,
+  type ClipRect,
+  type DepthBlock,
+  type Matrix,
+  pixel,
+  type RawContext,
+  type TextureSource,
+} from "./backend.js";
 import type { BitmapFont } from "./bitmap-font.js";
 import { type Color, toRGBA } from "./color.js";
 import { placeAt, type SpritesEach } from "./copies.js";
+import type { CompressedFormat } from "./ktx2.js";
 import { Layer, type LayerItem } from "./layer.js";
+import { asData } from "./linear.js";
 import { Shader } from "./shader.js";
-import { RenderTarget } from "./target.js";
+import { type ExternalTexture, RenderTarget, type TargetFormat, type TargetOptions } from "./target.js";
 
 /** A rectangular region of an image, in source pixels. */
 export interface Frame {
@@ -17,21 +28,70 @@ export interface Frame {
 
 export interface SpriteDrawOptions {
   /** Anchor as a fraction of the frame size. Default [0.5, 0.5] (centre). */
-  origin?: readonly [number, number];
-  scaleX?: number;
-  scaleY?: number;
+  origin?: readonly [number, number] | undefined;
+  scaleX?: number | undefined;
+  scaleY?: number | undefined;
   /** Radians. */
-  rotation?: number;
-  flipX?: boolean;
-  flipY?: boolean;
+  rotation?: number | undefined;
+  flipX?: boolean | undefined;
+  flipY?: boolean | undefined;
   /** Multiplied with the global alpha. */
-  alpha?: number;
+  alpha?: number | undefined;
   /** Colour multiplier. Default white. */
-  tint?: Color;
+  tint?: Color | undefined;
   /** 0..1 mix toward white, e.g. hit flashes. */
-  flash?: number;
+  flash?: number | undefined;
   /** Linear filtering for this sprite. Default: the game's setting (off when `pixelArt`). */
-  smooth?: boolean;
+  smooth?: boolean | undefined;
+  /**
+   * A float a custom shader reads as `user()` for this sprite (since 0.16): a share, a variant, a flag. Default 0.
+   * It stays in the batch, as `draw.sprites`' `each.user` does. WebGL2 only, and only inside `withShader`; without a
+   * custom shader, and on the Canvas 2D fallback, it does nothing.
+   */
+  user?: number | undefined;
+  /** A second float, read as `user2()` (since 0.16). Default 0. */
+  user2?: number | undefined;
+  /**
+   * Inside a `depth()` block: how near this sprite is, in the block's `range` units, larger nearer (since 0.18).
+   * Default: the block's `at`. Ignored outside a block and on the Canvas 2D fallback.
+   */
+  depth?: number | undefined;
+}
+
+/** Sprite options with every field present (`undefined` for a default): what `spriteOptions()` returns. */
+export type FullSpriteDrawOptions = { [K in keyof SpriteDrawOptions]-?: SpriteDrawOptions[K] };
+
+const WHITE = 0xffffffff;
+/**
+ * Options for `draw.sprite` with every field present, `undefined` where `o` leaves one out (the default). Build each options
+ * object with it and they all share one shape, which keeps `draw.sprite` fast: V8 caches property lookups for up
+ * to four object shapes, and a game passing `{ rotation }` here, `{ tint }` there and `{}` elsewhere goes past
+ * that. Eight shapes made `draw.sprite` about twice as slow as the same eight built here (200k calls, Node 22).
+ * A game that only ever passes one or two shapes doesn't need it: there it costs a little.
+ * Make them once and change fields in place; creating one per call allocates.
+ *
+ * ```ts
+ * const ship = spriteOptions({ rotation: 0 });
+ * ship.rotation = angle;
+ * draw.sprite(img, x, y, ship);
+ * ```
+ */
+export function spriteOptions(o: SpriteDrawOptions = {}): FullSpriteDrawOptions {
+  return {
+    origin: o.origin,
+    scaleX: o.scaleX,
+    scaleY: o.scaleY,
+    rotation: o.rotation,
+    flipX: o.flipX,
+    flipY: o.flipY,
+    alpha: o.alpha,
+    tint: o.tint,
+    flash: o.flash,
+    smooth: o.smooth,
+    user: o.user,
+    user2: o.user2,
+    depth: o.depth,
+  };
 }
 
 export interface TextDrawOptions {
@@ -43,9 +103,9 @@ export interface TextDrawOptions {
   alpha?: number;
 }
 
-const NO_OPTIONS: SpriteDrawOptions = Object.freeze({});
+// Same shape as spriteOptions(), so calls without options don't add one.
+const NO_OPTIONS: SpriteDrawOptions = spriteOptions();
 const NO_EACH: SpritesEach = Object.freeze({});
-const WHITE = 0xffffffff;
 
 /**
  * Immediate-mode drawing in logical units, the same API on WebGL2 and Canvas 2D (ADR 0007).
@@ -79,6 +139,8 @@ export class Draw {
   readonly clips: ClipRect[] = [];
   /** @internal */
   shader: Shader | null = null;
+  /** @internal The `depth()` block drawing is in, if any. */
+  dm: DepthBlock | null = null;
   /** The render target being drawn into, or null for the canvas. */
   /** @internal */
   target: RenderTarget | null = null;
@@ -115,6 +177,14 @@ export class Draw {
   /** Which backend is active. */
   get kind(): "webgl2" | "2d" {
     return this.backend.kind;
+  }
+
+  /**
+   * GPU compression families this renderer can draw ("bc7", "etc2", "astc4x4"), so a game can pick which
+   * `CompressedTexture` file to load. Empty on Canvas 2D. Since 0.17.
+   */
+  get compressedFormats(): ReadonlySet<CompressedFormat> {
+    return this.backend.compressedFormats ?? new Set();
   }
 
   /** Draw calls this frame: batched GPU calls on WebGL2, one per quad on Canvas 2D. */
@@ -366,6 +436,19 @@ export class Draw {
 
   /** Draw an image frame (or a whole image) at `x, y`, anchored by `origin`. Allocation-free hot path. */
   sprite(frame: Frame | TextureSource, x: number, y: number, o: SpriteDrawOptions = NO_OPTIONS): void {
+    const b = this.backend;
+    // Kept small so V8 inlines it into the caller's loop: a call it can't inline boxes x and y on the heap.
+    if (b.sprite && !this.rec) {
+      // The backend does the transform algebra itself (on the GPU).
+      this.quads++;
+      b.sprite(this.mver, this.m, this.frameOf(frame), x, y, o, this.spriteColor(o), o.smooth ?? this.smooth);
+      return;
+    }
+    this.spriteSlow(frame, x, y, o);
+  }
+
+  /** `sprite()` while recording a layer, or on a backend without its own sprite path (Canvas 2D). */
+  private spriteSlow(frame: Frame | TextureSource, x: number, y: number, o: SpriteDrawOptions): void {
     if (this.rec) {
       const smooth = o.smooth ?? this.smooth;
       const m = this.m;
@@ -379,21 +462,14 @@ export class Draw {
       });
       return;
     }
-    const b = this.backend;
-    if (b.sprite) {
-      // The backend does the transform algebra itself (on the GPU).
-      this.quads++;
-      b.sprite(this.mver, this.m, this.frameOf(frame), x, y, o, this.spriteColor(o), o.smooth ?? this.smooth);
-      return;
-    }
     const f = this.place(frame, x, y, o);
     const t = this.tmp;
     const smooth = o.smooth ?? this.smooth;
     if (!smooth && t[1] === 0 && t[2] === 0) {
       // Pixel art: put unrotated sprites on whole pixels. Nearest sampling at fractional positions
       // makes edges gain and lose a pixel from frame to frame, which reads as flicker.
-      t[4] = Math.round(t[4]);
-      t[5] = Math.round(t[5]);
+      t[4] = pixel(t[4]);
+      t[5] = pixel(t[5]);
     }
     this.quads++;
     this.backend.quad(t, f.image, f.x, f.y, f.w, f.h, this.spriteColor(o), o.flash ?? 0, smooth);
@@ -436,11 +512,12 @@ export class Draw {
       // Every offset used must fit inside the last record.
       const e = each as SpritesEach;
       let last = (e.position ?? 0) + 1;
-      for (const field of [e.scale, e.rotation, e.color, e.frame]) if (typeof field === "number") last = Math.max(last, field);
+      for (const field of [e.scale, e.rotation, e.color, e.frame, e.user, e.user2, e.depth])
+        if (typeof field === "number") last = Math.max(last, field);
       count = Math.min(Math.floor(count) || 0, Math.floor((positions.length - last - 1) / stride) + 1);
     } else count = Math.min(Math.floor(count) || 0, positions.length >> 1);
     if (each && !stride) {
-      for (const field of [each.scale, each.rotation, each.color, each.frame]) {
+      for (const field of [each.scale, each.rotation, each.color, each.frame, each.user, each.user2, each.depth]) {
         if (typeof field === "number") throw new TypeError("draw.sprites: offsets in each need each.stride");
         if (field !== undefined) count = Math.min(count, field.length);
       }
@@ -449,8 +526,14 @@ export class Draw {
       this.warnIfDetached(positions, each);
       return;
     }
-    // Under a custom shader, the per-copy program runs the effect: route plain copies through it too.
-    if (stride || this.shader || (each && (each.scale || each.rotation || each.color || each.frame))) {
+    // Under a custom shader, the per-copy program runs the effect, and in a depth block it carries the depth: route
+    // plain copies through it too.
+    if (
+      stride ||
+      this.shader ||
+      this.dm ||
+      (each && (each.scale || each.rotation || each.color || each.frame || each.user || each.user2 || each.depth))
+    ) {
       this.spritesEach(frame, positions, count, o, each ?? NO_EACH);
       return;
     }
@@ -467,7 +550,15 @@ export class Draw {
     if (this.warnedDetached) return;
     if (
       !isDetached(positions) &&
-      !(each && (isDetached(each.scale) || isDetached(each.rotation) || isDetached(each.color) || isDetached(each.frame)))
+      !(
+        each &&
+        (isDetached(each.scale) ||
+          isDetached(each.rotation) ||
+          isDetached(each.color) ||
+          isDetached(each.frame) ||
+          isDetached(each.user) ||
+          isDetached(each.user2))
+      )
     )
       return;
     this.warnedDetached = true;
@@ -523,6 +614,7 @@ export class Draw {
       rotation,
       color: this.spriteColor(o),
       flash: o.flash ?? 0,
+      depth: o.depth,
       smooth,
       // Like sprite(): per copy, whole pixels when that copy doesn't rotate.
       snap: !smooth && m[1] === 0 && m[2] === 0,
@@ -613,8 +705,8 @@ export class Draw {
         this.local(lx, ly, f.w, f.h);
         if (this.tmp[1] === 0 && this.tmp[2] === 0) {
           // A parent translation can reintroduce fractions after local alignment. Snap like pixel-art sprites.
-          this.tmp[4] = Math.round(this.tmp[4]);
-          this.tmp[5] = Math.round(this.tmp[5]);
+          this.tmp[4] = pixel(this.tmp[4]);
+          this.tmp[5] = pixel(this.tmp[5]);
         }
         this.quads++;
         this.backend.quad(this.tmp, f.image, f.x, f.y, f.w, f.h, color, 0, false);
@@ -626,9 +718,23 @@ export class Draw {
 
   // ---- render targets ----------------------------------------------------------------------
 
-  /** An offscreen image of `width × height` pixels to draw into with `into()`, then draw like any image. */
-  createTarget(width: number, height: number): RenderTarget {
-    return new RenderTarget(width, height);
+  /**
+   * An offscreen image of `width × height` pixels to draw into with `into()`, then draw like any image. Pass
+   * `{ data: true }` for a target that holds data rather than colour (velocities, a simulation field): under
+   * `blendSpace: "linear"` colour targets are stored as sRGB, data targets keep their values as written. Pass
+   * `{ format: "rgba16f" }` for values above 1 (since 0.13); check `target.format`, since it falls back to `rgba8`
+   * where the GPU can't render to half floats.
+   */
+  createTarget(width: number, height: number, options: TargetOptions & { data?: boolean } = {}): RenderTarget {
+    const want = options.format ?? "rgba8";
+    const format = want === "rgba8" || this.backend.supportsTarget?.(want) ? want : "rgba8";
+    const target = new RenderTarget(width, height, format, options.depth && (options.depthBits ?? 24));
+    return options.data ? asData(target) : target;
+  }
+
+  /** Whether `createTarget` can give you `format` here, without making one. Since 0.13. */
+  supportsTarget(format: TargetFormat): boolean {
+    return format === "rgba8" || (this.backend.supportsTarget?.(format) ?? false);
   }
 
   /**
@@ -719,7 +825,44 @@ export class Draw {
     return this.backend.contextLost ?? false;
   }
 
-  /** Re-upload a source whose pixels changed (e.g. a canvas you draw into). */
+  /**
+   * Run raw GPU code in the middle of a frame, in draw order: everything drawn before is submitted first, and what
+   * `run` draws lands under everything drawn after. On WebGL2, spryte unbinds its sampler objects first (so your
+   * textures' own filtering applies), and after `run` binds again everything it relies on: its program, vertex
+   * array, blend state, the current destination (render target or canvas) and viewport, the scissor for the
+   * current clip, and the GL state it keeps fixed (listed in `docs/architecture.md`). So `run` may change any GL
+   * state; it should leave nothing it bound that spryte might sample or draw into. Skipped while the context is
+   * lost. On Canvas 2D, `run` gets the current context between `save()` and `restore()`. Since 0.18.
+   *
+   * ```ts
+   * draw.sprite(sky, 0, 0);
+   * draw.external((raw) => { if (raw.kind === "webgl2") renderer.render(scene, camera); }); // three.js on the same context
+   * draw.sprite(view, 0, 0); // a lent ExternalTexture with three.js's render target
+   * ```
+   */
+  external(run: (raw: RawContext) => void): void {
+    if (this.backend.foreign) this.backend.foreign(run);
+    else run(this.backend.raw);
+  }
+
+  /**
+   * Draw `key` as `texture`, a GL texture spryte doesn't own (such as a three.js render target's texture on the same
+   * context), from now on: `draw.sprite({ image: key, x, y, w, h }, ...)` and every other image draw take it.
+   * `width` and `height` are the texture's size in pixels, and source rectangles count from its top-left corner.
+   * Pass `flipY: true` for a texture stored bottom row first, as anything rendered into a framebuffer is. spryte
+   * never uploads to or deletes it; calling again with another texture or size replaces it, and `invalidate(key)`
+   * forgets it. The texture should hold premultiplied alpha. Drawing `key` before it's lent throws. Does nothing on
+   * Canvas 2D, which skips drawing `key`. Since 0.18.
+   */
+  lend(key: ExternalTexture, texture: WebGLTexture, width: number, height: number, options?: { flipY?: boolean }): void {
+    key.width = width;
+    key.height = height;
+    this.frames.delete(key);
+    if (this.lastImage === key) this.lastImage = null;
+    this.backend.lend?.(key, texture, width, height, options?.flipY === true);
+  }
+
+  /** Re-upload a source whose pixels changed (e.g. a canvas you draw into). For an `ExternalTexture`, forget its lent texture. */
   invalidate(src: TextureSource): void {
     this.backend.invalidate(src);
     this.frames.delete(src);
@@ -778,7 +921,10 @@ export class Draw {
   dispose(): void {
     this.backend.dispose();
     this.backend = disposed(this.backend);
+    this.isDisposed = true;
   }
+
+  private isDisposed = false;
 
   /** Tell spryte the canvas's backing size changed: call it with `canvas.width, canvas.height` after setting them. */
   resize(w: number, h: number): void {
@@ -789,6 +935,11 @@ export class Draw {
 
   /** @internal Switch to a backend that finished loading (the Canvas 2D fallback), at the current size. */
   setBackend(backend: Backend): void {
+    // Disposed while the fallback was still loading: it stays disposed, and the late backend is let go too.
+    if (this.isDisposed) {
+      backend.dispose();
+      return;
+    }
     this.backend.dispose();
     this.backend = backend;
     if (this.backingW) backend.resize(this.backingW, this.backingH);
@@ -881,6 +1032,7 @@ function recording(was: Backend): Backend {
     mesh: fail,
     quads: fail,
     copies: fail,
+    foreign: fail,
     setBlend: fail,
     setClip: fail,
     setTarget: fail,
@@ -907,6 +1059,7 @@ function disposed(was: Backend): Backend {
     mesh: fail,
     quads: fail,
     copies: fail,
+    foreign: fail,
     setBlend: fail,
     setClip: fail,
     setTarget: fail,

@@ -1,4 +1,4 @@
-import type { Matrix } from "./backend.js";
+import { type Matrix, pixel } from "./backend.js";
 import type { Frame } from "./draw.js";
 
 /**
@@ -34,6 +34,39 @@ export interface SpritesEach {
    * With `stride`, an offset into each record.
    */
   frame?: ArrayLike<number> | number;
+  /**
+   * One float per copy for a custom shader to read as `user()` (a copy's place in a row, a particle's age, a tile
+   * variant). Since spryte 0.13. With `stride`, an offset into each record.
+   *
+   * ```ts
+   * const fade = draw.createShader(`
+   *   uniform float time;
+   *   vec4 effect(vec4 color, highp vec2 uv) {
+   *     float t = clamp((time - user() * 0.05) * 4.0, 0.0, 1.0); // each copy starts 50 ms after the last
+   *     return source(uv) * color * t;
+   *   }
+   * `);
+   * fade.set("time", seconds);
+   * draw.withShader(fade, () => draw.sprites(tile, positions, n, {}, { user: place })); // place[i] = i
+   * ```
+   *
+   * Limits: `user()` is 0 for everything that isn't a `draw.sprites` copy or a `draw.sprite` with its own `user`
+   * option (since 0.16; before that, `sprite()` always read 0), such as `text()` and shapes. The default
+   * program ignores the value, and so does the Canvas 2D fallback, which ignores shaders altogether. The count
+   * is clamped to the shortest array, as for the other fields. A float holds whole numbers exactly up to
+   * 16,777,216.
+   */
+  user?: ArrayLike<number> | number;
+  /**
+   * A second float per copy, read as `user2()`, for a shader that needs two (a glyph's place and its line).
+   * Same rules as `user`. Experimental, added 2026-11-09.
+   */
+  user2?: ArrayLike<number> | number;
+  /**
+   * Inside a `depth()` block: how near each copy is, in the block's range units, larger nearer (since 0.18). Copies
+   * without it take `options.depth`, or the block's `at`. With `stride`, an offset into each record.
+   */
+  depth?: ArrayLike<number> | number;
 }
 
 /**
@@ -60,6 +93,8 @@ export interface CopySpec {
   /** Shared 0xRRGGBBAA (tint × alpha × global alpha). */
   color: number;
   flash: number;
+  /** `options.depth`: every copy's depth inside a `depth()` block, unless `each.depth` gives one per copy. */
+  depth: number | undefined;
   smooth: boolean;
   /** Pixel art under a rotation-free transform: copies whose own rotation is zero snap to whole pixels. */
   snap: boolean;
@@ -139,8 +174,8 @@ export function copyAt(c: CopySpec, i: number, out: Matrix, f: Frame): number {
   const p = i * c.stride + c.offset;
   placeAt(c.m, f.w, f.h, c.positions[p] as number, c.positions[p + 1] as number, c.originX, c.originY, c.scaleX * k, c.scaleY * k, r, out);
   if (c.snap && !r) {
-    out[4] = Math.round(out[4]);
-    out[5] = Math.round(out[5]);
+    out[4] = pixel(out[4]);
+    out[5] = pixel(out[5]);
   }
   const color = e.color;
   const each =

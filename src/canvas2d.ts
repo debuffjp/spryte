@@ -1,8 +1,9 @@
-import type { Backend, BlendMode, ClipRect, Matrix, RawContext, TextureSource } from "./backend.js";
+import { type Backend, type BlendMode, type ClipRect, type Matrix, pixel, type RawContext, type TextureSource } from "./backend.js";
 import { rgbaToCss } from "./color.js";
 import { type CopySpec, copyAt, frameAt } from "./copies.js";
+import { CompressedTexture } from "./ktx2.js";
 import type { Shader } from "./shader.js";
-import { RenderTarget } from "./target.js";
+import { ExternalTexture, RenderTarget } from "./target.js";
 
 type Surface = HTMLCanvasElement | OffscreenCanvas;
 
@@ -23,6 +24,7 @@ export class Canvas2DBackend implements Backend {
   private readonly surfaces = new WeakMap<RenderTarget, Surface>();
   private target: RenderTarget | null = null;
   private warnedShader = false;
+  private warnedCompressed = false;
   private warnedFilter = false;
   private scale = 1;
   private smoothing: boolean | undefined;
@@ -81,7 +83,8 @@ export class Canvas2DBackend implements Backend {
       ctx.imageSmoothingEnabled = smooth;
       this.smoothing = smooth;
     }
-    const image = src instanceof RenderTarget ? this.surface(src) : src;
+    const image = this.drawable(src);
+    if (!image) return;
     ctx.globalAlpha = (color & 0xff) / 255;
     const rgb = color >>> 8;
     if (rgb === 0xffffff && !(flash > 0)) ctx.drawImage(image, sx, sy, sw, sh, 0, 0, 1, 1);
@@ -110,8 +113,8 @@ export class Canvas2DBackend implements Backend {
       q[4] = t[4] + m[0] * x + m[2] * y;
       q[5] = t[5] + m[1] * x + m[3] * y;
       if (snap) {
-        q[4] = Math.round(q[4]);
-        q[5] = Math.round(q[5]);
+        q[4] = pixel(q[4]);
+        q[5] = pixel(q[5]);
       }
       this.quad(q, src, sx, sy, sw, sh, color, flash, smooth);
     }
@@ -148,7 +151,8 @@ export class Canvas2DBackend implements Backend {
       ctx.imageSmoothingEnabled = smooth;
       this.smoothing = smooth;
     }
-    const image = src instanceof RenderTarget ? this.surface(src) : src;
+    const image = this.drawable(src);
+    if (!image) return;
     const rgb = color >>> 8;
     const plain = rgb === 0xffffff && !(flash > 0);
     const tex = plain ? image : this.shaded(image, src instanceof RenderTarget, sx, sy, sw, sh, rgb, flash);
@@ -264,6 +268,14 @@ export class Canvas2DBackend implements Backend {
     this.smoothing = undefined;
   }
 
+  foreign(run: (raw: RawContext) => void): void {
+    // The current destination: the canvas, or a render target's canvas inside `draw.into`.
+    const ctx = this.ctx;
+    ctx.save();
+    run({ kind: "2d", ctx });
+    ctx.restore();
+  }
+
   invalidate(src: TextureSource): void {
     this.shades.delete(src);
     if (this.memo?.src === src) this.memo = null;
@@ -301,6 +313,19 @@ export class Canvas2DBackend implements Backend {
       return;
     }
     this.ctx.filter = css;
+  }
+
+  /** What `drawImage` takes for `src`, or null for a compressed texture, which Canvas 2D can't decode. */
+  private drawable(src: TextureSource): CanvasImageSource | null {
+    if (src instanceof RenderTarget) return this.surface(src);
+    // A lent GL texture: there is none on Canvas 2D.
+    if (src instanceof ExternalTexture) return null;
+    if (!(src instanceof CompressedTexture)) return src;
+    if (!this.warnedCompressed) {
+      this.warnedCompressed = true;
+      console.warn("spryte: compressed textures need WebGL2; the Canvas 2D fallback skips them, so load a PNG there");
+    }
+    return null;
   }
 
   setShader(shader: Shader | null): void {

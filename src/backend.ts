@@ -2,12 +2,35 @@
 export type Matrix = [number, number, number, number, number, number];
 
 /**
+ * The nearest whole pixel, halves rounding up. It matches `Math.round` except for -0 and 0.49999999999999994, and V8
+ * runs it about twice as fast, which shows on the per-sprite path. The shaders snap with the same rule.
+ */
+export function pixel(v: number): number {
+  return Math.floor(v + 0.5);
+}
+
+/**
  * How drawing combines with what's underneath. `add` brightens (glows, fire), `multiply` darkens (shadows,
  * tinted lighting), `screen` lightens softly, and `erase` cuts alpha out of what's there (holes in a render
  * target, masks). On a see-through target `multiply` follows the GPU formula, which hides drawing over fully
  * transparent pixels where Canvas 2D shows it.
  */
 export type BlendMode = "normal" | "add" | "multiply" | "screen" | "erase";
+
+/**
+ * How drawing inside `depth()` meets the depth buffer (since 0.18). `opaque` writes depth with blending off,
+ * `cutout` also drops pixels below half alpha and draws the rest at full alpha, `blend` tests depth without
+ * writing it and blends as usual.
+ */
+export type DepthMode = "opaque" | "cutout" | "blend";
+
+/** @internal A `depth()` block: its mode, its range and the depth of what draws without one of its own. */
+export interface DepthBlock {
+  mode: DepthMode;
+  lo: number;
+  hi: number;
+  at: number;
+}
 
 export interface ClipRect {
   x: number;
@@ -21,13 +44,37 @@ export type RawContext = { kind: "webgl2"; gl: WebGL2RenderingContext } | { kind
 
 import type { CopySpec } from "./copies.js";
 import type { Frame, SpriteDrawOptions } from "./draw.js";
+import type { CompressedFormat, CompressedTexture } from "./ktx2.js";
 import type { Layer } from "./layer.js";
 import type { Shader } from "./shader.js";
 import type { ShapeBuffer } from "./shapes.js";
-import type { RenderTarget } from "./target.js";
+import type { ExternalTexture, RenderTarget, TargetFormat } from "./target.js";
 
 /** Image sources the renderer can draw. Textures are cached per source object. */
-export type TextureSource = HTMLImageElement | HTMLCanvasElement | OffscreenCanvas | ImageBitmap | RenderTarget;
+export type TextureSource =
+  | HTMLImageElement
+  | HTMLCanvasElement
+  | OffscreenCanvas
+  | ImageBitmap
+  | RenderTarget
+  | CompressedTexture
+  | ExternalTexture;
+
+/**
+ * What `Backend.external` hands the code it runs.
+ * @internal
+ */
+export interface ExternalContext {
+  /** The destination's logical size, for mapping logical units to clip space. */
+  width: number;
+  height: number;
+  /** Changes when the context is restored after a loss: GL objects made before then are gone. */
+  generation: number;
+  /** Compile and link a program with spryte's shader prelude (`spryte_toLinear`). */
+  link(vertex: string, fragment: string, label: string): WebGLProgram;
+  /** Call `free` when the renderer is disposed. */
+  release(free: () => void): void;
+}
 
 /**
  * What a rendering backend implements. Everything is expressed as quads: a transform that maps the
@@ -39,8 +86,12 @@ export interface Backend {
   readonly raw: RawContext;
   /** True while the GPU context is lost, where that can happen (WebGL2). */
   readonly contextLost?: boolean;
+  /** Whether render targets can use `format`. Missing means only `rgba8`. */
+  supportsTarget?(format: TargetFormat): boolean;
   /** GPU draw calls submitted so far this frame, where the backend batches (WebGL2). */
   readonly drawCalls?: number;
+  /** Compression families the GPU decodes. WebGL2 only. */
+  readonly compressedFormats?: ReadonlySet<CompressedFormat>;
   /** Begin a frame: clear to `clear` (0xRRGGBBAA; null keeps what's there) at the given logical size and backing scale. */
   begin(clear: number | null, width: number, height: number, scale: number): void;
   /**
@@ -93,6 +144,16 @@ export interface Backend {
   /** Copies of one frame with per-copy scale, rotation or colour (`draw.sprites` with `each`). */
   copies(spec: CopySpec): void;
   /**
+   * Run GL code that lives outside the backend (`lines()`), so apps that don't import it don't bundle it. Queued
+   * drawing is submitted first and the backend's own program and vertex array are bound again after. WebGL2 only.
+   */
+  external?(run: (gl: WebGL2RenderingContext, at: ExternalContext) => void): void;
+  /**
+   * `draw.external`: submit queued drawing, run `run` with the raw context, then restore the state the backend
+   * assumes between draws. Missing means `run` is called with nothing to submit or restore.
+   */
+  foreign?(run: (raw: RawContext) => void): void;
+  /**
    * Fill (`width` 0) or stroke a path of `n` points (x0, y0, x1, y1, …) in the units `m` maps to logical space.
    * `aa` is one device pixel in those units, for edge antialiasing where the backend does its own. The
    * tessellator comes from the shape functions, so it's only in apps that draw shapes.
@@ -139,6 +200,8 @@ export interface Backend {
   setTarget(target: RenderTarget | null, clear: number | null, width: number, height: number): void;
   /** Draw subsequent quads with a custom fragment effect (null: the default). */
   setShader(shader: Shader | null): void;
+  /** @internal Depth for what follows (`depth()` installs it): see `DepthBackend.setDepth`. WebGL2 only. */
+  setDepth?(mode: DepthMode | null, lo: number, hi: number, at: number): void;
   /** Canvas 2D only: a CSS filter (`"none"` to clear) for subsequent draws. Its presence selects CSS filters in `filter()`. */
   setFilter?(css: string): void;
   /** Free a target's GPU or canvas storage. */
@@ -151,7 +214,7 @@ export interface Backend {
   /** Drop cached GPU data for a source whose pixels changed. */
   invalidate(src: TextureSource): void;
   /** Draw `key` from a texture spryte didn't create (top row first), which it samples but never uploads to or deletes. */
-  lend?(key: TextureSource, tex: WebGLTexture, w: number, h: number): void;
+  lend?(key: TextureSource, tex: WebGLTexture, w: number, h: number, flipY: boolean): void;
   /**
    * Copy `w × h` pixels of `from` into `dst` at (`x`, `y`), where `dst` (a canvas this backend may hold as a
    * texture) has already been updated the same way. Lets a texture atlas upload one new region instead of

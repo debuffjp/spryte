@@ -65,6 +65,8 @@ class SharedBackend extends WebGL2Backend {
   fbH: number;
   /** The host's scissor box at `begin()`, or null when its scissor test was off. */
   private hostScissor: Int32Array | null = null;
+  /** Whether the host's stencil test was on at `begin()`, so `draw.external` can put it back. */
+  private hostStencil = false;
   /** The context was restored since the last frame: rebuild at the next `begin()`, inside the host's slot. */
   private restored = false;
   // Passive listeners: the host owns the events (its preventDefault lets the browser restore) and its own
@@ -112,18 +114,11 @@ class SharedBackend extends WebGL2Backend {
     }
     // The host may have freed or re-created its textures since (Pixi's texture GC does), so ask again this frame.
     this.forgetBorrowed();
-    // The host drew since last frame: rebind everything spryte otherwise assumes stays bound.
-    gl.useProgram(this.active.program);
-    gl.bindVertexArray(this.vao);
-    gl.enable(gl.BLEND);
-    gl.blendEquation(gl.FUNC_ADD);
-    this.applyBlend();
-    gl.disable(gl.DEPTH_TEST);
-    gl.disable(gl.CULL_FACE);
-    gl.colorMask(true, true, true, true);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     // Scissor and stencil stay as the host set them: its camera viewport or mask applies to spryte too.
     this.hostScissor = gl.isEnabled(gl.SCISSOR_TEST) ? gl.getParameter(gl.SCISSOR_BOX) : null;
+    this.hostStencil = gl.isEnabled(gl.STENCIL_TEST);
+    // The host drew since last frame: rebind everything spryte otherwise assumes stays bound.
+    this.rebind();
     super.begin(clear, width, height);
   }
 
@@ -140,14 +135,16 @@ class SharedBackend extends WebGL2Backend {
     this.scissor(null);
   }
 
-  override setClip(rect: ClipRect | null): void {
+  protected override applyClip(rect: ClipRect | null): void {
     // Inside a render target the host's scissor doesn't apply: it's in the host framebuffer's pixels.
-    if (this.target || this.lost) {
-      super.setClip(rect);
-      return;
-    }
-    this.flush();
-    this.scissor(rect);
+    if (this.target) super.applyClip(rect);
+    else this.scissor(rect);
+  }
+
+  protected override stencil(): void {
+    const gl = this.gl;
+    if (this.hostStencil) gl.enable(gl.STENCIL_TEST);
+    else gl.disable(gl.STENCIL_TEST);
   }
 
   override setTarget(target: RenderTarget | null, clear: number | null, width: number, height: number): void {

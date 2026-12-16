@@ -1,5 +1,6 @@
 import type { Backend } from "./backend.js";
 import { Draw } from "./draw.js";
+import { linearContexts } from "./linear.js";
 import { WebGL2Backend } from "./webgl2.js";
 
 export interface RendererOptions {
@@ -20,6 +21,23 @@ export interface RendererOptions {
    * lets the compositor skip blending).
    */
   transparent?: boolean;
+  /**
+   * Where ink meets paper. `srgb` (default) mixes the sRGB bytes, as CSS and Canvas 2D do: anti-aliased edges come
+   * out dark, so dark-on-light text and shapes look heavier and light-on-dark ones thinner. `linear` mixes in linear
+   * light, so swapping the two colours keeps the weight, and glows and soft edges add up like light. It draws into
+   * an sRGB framebuffer and copies it to the canvas at `end()`, one extra full-screen pass. Colour images are
+   * stored as sRGB; mark data images (MSDF atlases, lookup tables) with `asData` before their first draw. Custom
+   * shaders receive linear colours and convert their own colour uniforms with `spryte_toLinear`. WebGL2 only:
+   * the Canvas 2D fallback always mixes sRGB. Default `srgb`.
+   */
+  blendSpace?: "srgb" | "linear";
+  /**
+   * Give the canvas a depth buffer, for depth tests you set up yourself through `draw.raw`. spryte draws in call
+   * order and never reads one, so by default the canvas has none (since 0.18.0; before that every canvas got
+   * WebGL's default depth buffer, usually 24 bits, about 4 bytes per pixel that nothing used). WebGL2 only.
+   * Default false.
+   */
+  depth?: boolean;
 }
 
 /**
@@ -35,13 +53,18 @@ export function createRenderer(canvas: HTMLCanvasElement, options: RendererOptio
   if (choice !== "2d") {
     // alpha:false lets the compositor skip blending. No desynchronized: the low-latency path flickers on
     // Windows laptops with two GPUs (seen in shipped games), and the latency it saves is a frame at most.
-    // preserveDrawingBuffer:false is fastest; captures render and read in the same task.
+    // preserveDrawingBuffer:false is fastest; captures render and read in the same task. depth:false unless asked:
+    // WebGL's default is a depth buffer, which spryte never reads, and Chrome clears it every frame.
+    const linear = options.blendSpace === "linear";
     const gl = canvas.getContext("webgl2", {
       alpha: options.transparent ?? false,
+      // Linear mode draws into its own framebuffer, which gets the depth buffer instead.
+      depth: !linear && options.depth === true,
       antialias: false,
       premultipliedAlpha: true,
       powerPreference: "high-performance",
     });
+    if (gl && linear) linearContexts.set(gl, options.depth === true);
     if (gl) return new Draw(new WebGL2Backend(gl, options.mipmaps), options.smooth ?? true);
     if (choice === "webgl2")
       throw new Error('spryte: WebGL2 is unavailable in this browser (use backend: "auto" to fall back to Canvas 2D)');
